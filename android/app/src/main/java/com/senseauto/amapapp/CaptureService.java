@@ -50,6 +50,7 @@ public final class CaptureService extends Service {
     public void onCreate() {
         super.onCreate();
         instance = this;
+        amap = AmapCollector.get(this);
     }
 
     @Override
@@ -101,12 +102,12 @@ public final class CaptureService extends Service {
         imu = new ImuCollector(this, tx, imuThread);
         gnss = new GnssCollector(this, tx, gnssThread);
         camera = new CameraCollector(this, tx, camThread);
-        amap = new AmapCollector(this, tx);
+        amap = AmapCollector.get(this);
+        amap.setTransport(tx);
 
         imu.start();
         gnss.start();
         camera.start();
-        amap.start();
 
         histRun = true;
         histThread = new Thread(this::historyLoop, "hist");
@@ -211,6 +212,39 @@ public final class CaptureService extends Service {
                 o.put("loc_lat", amap.locLat); o.put("loc_lon", amap.locLon);
                 o.put("loc_speed", amap.locSpeed); o.put("loc_bearing", amap.locBearing);
                 o.put("loc_acc", amap.locAcc);
+                o.put("navi_state", amap.naviState);
+                o.put("navi_mode", amap.naviMode);
+                o.put("error_code", amap.errorCode);
+                o.put("error_text", amap.errorText == null ? "" : amap.errorText);
+                o.put("selected_index", amap.selectedIndex);
+                o.put("plan_count", amap.plans.size());
+                o.put("dest_lat", amap.destLat);
+                o.put("dest_lon", amap.destLon);
+                o.put("tts_text", amap.ttsText == null ? "" : amap.ttsText);
+                o.put("voice_on", amap.voiceOn);
+                o.put("lane_count", amap.laneCount);
+                o.put("lane_recommended", amap.laneRecommended);
+                o.put("lane_back", intArray(amap.laneBack));
+                o.put("lane_front", intArray(amap.laneFront));
+                o.put("cross_width", amap.crossWidth);
+                o.put("cross_height", amap.crossHeight);
+                o.put("cross_image", amap.crossImage == null ? "" : amap.crossImage);
+                JSONArray plans = new JSONArray();
+                int sel = amap.selectedIndex;
+                for (int i = 0; i < amap.plans.size(); i++) {
+                    AmapCollector.Plan p = amap.plans.get(i);
+                    JSONObject po = new JSONObject();
+                    po.put("route_id", p.routeId);
+                    po.put("path_id", p.pathId);
+                    po.put("length_m", p.length);
+                    po.put("time_s", p.time);
+                    po.put("toll", p.toll);
+                    po.put("lights", p.lights);
+                    po.put("label", p.label == null ? "" : p.label);
+                    po.put("selected", i == sel);
+                    plans.put(po);
+                }
+                o.put("plans", plans);
                 root.put("amap", o);
                 if (amap.naviCount.get() > 0 || !amap.curRoad.isEmpty() || !amap.nextRoad.isEmpty()) {
                     JSONObject n = new JSONObject();
@@ -218,6 +252,8 @@ public final class CaptureService extends Service {
                     n.put("next_road", amap.nextRoad);
                     n.put("path_retain_m", amap.pathRetainDist);
                     n.put("step_retain_m", amap.stepRetainDist);
+                    n.put("path_retain_s", amap.pathRetainTime);
+                    n.put("step_retain_s", amap.stepRetainTime);
                     n.put("icon", amap.iconType);
                     root.put("navi", n);
                 } else {
@@ -290,6 +326,14 @@ public final class CaptureService extends Service {
         return Math.round(v * 1000.0) / 1000.0;
     }
 
+    private static JSONArray intArray(int[] a) {
+        JSONArray arr = new JSONArray();
+        if (a != null) {
+            for (int v : a) arr.put(v);
+        }
+        return arr;
+    }
+
     @Override
     public void onDestroy() {
         histRun = false;
@@ -297,7 +341,8 @@ public final class CaptureService extends Service {
         try { if (imu != null) imu.stop(); } catch (Throwable ignore) {}
         try { if (gnss != null) gnss.stop(); } catch (Throwable ignore) {}
         try { if (camera != null) camera.stop(); } catch (Throwable ignore) {}
-        try { if (amap != null) amap.stop(); } catch (Throwable ignore) {}
+        // 停止采集只卸载传输，不销毁进程级导航核心，导航继续运行
+        try { if (amap != null) amap.setTransport(null); } catch (Throwable ignore) {}
         try { if (tx != null) tx.stop(); } catch (Throwable ignore) {}
         if (imuThread != null) imuThread.quitSafely();
         if (gnssThread != null) gnssThread.quitSafely();

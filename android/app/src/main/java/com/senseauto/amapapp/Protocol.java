@@ -17,6 +17,8 @@ public final class Protocol {
     public static final byte T_ROUTE = 0x04;
     public static final byte T_IMAGE = 0x05;
     public static final byte T_STATUS = 0x06;
+    public static final byte T_NAVI_STATE = 0x07;
+    public static final byte T_NAVI_AUX = 0x08;
     public static final byte T_PING = 0x10;
     public static final byte T_PONG = 0x11;
 
@@ -105,6 +107,51 @@ public final class Protocol {
         p.putShort((short) 0).putShort((short) 1);
         p.put(gray);
         return frame(T_IMAGE, seq, tMonoNs, p.array());
+    }
+
+    /**
+     * 导航状态帧（0x07），固定 28 字节：
+     * state u8, naviType u8, planCount u16, errorCode i32, selectedPathId i64,
+     * routeLengthM i32, routeTimeS i32, selectedIndex u8, reserved u8+u16。
+     */
+    public static byte[] naviState(int seq, long tMonoNs, int state, int naviType,
+                                   int planCount, int errorCode, long selectedPathId,
+                                   int routeLengthM, int routeTimeS, int selectedIndex) {
+        ByteBuffer p = ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN);
+        p.put((byte) state).put((byte) naviType);
+        p.putShort((short) planCount);
+        p.putInt(errorCode);
+        p.putLong(selectedPathId);
+        p.putInt(routeLengthM).putInt(routeTimeS);
+        p.put((byte) selectedIndex).put((byte) 0).putShort((short) 0);
+        return frame(T_NAVI_STATE, seq, tMonoNs, p.array());
+    }
+
+    /**
+     * 导航辅助帧（0x08）：车道、路口放大尺寸、最新语音文本。
+     * u8 laneCount, u8 recommendedIdx, u16 crossW, u16 crossH, u16 ttsLen,
+     * tts UTF-8, laneCount × (i32 backgroundLane, i32 frontLane)。
+     */
+    public static byte[] naviAux(int seq, long tMonoNs,
+                                 int laneCount, int recommendedLane,
+                                 int crossWidth, int crossHeight,
+                                 String ttsText, int[] laneBack, int[] laneFront) {
+        byte[] t = safe(ttsText);
+        if (t.length > 60000) {
+            byte[] cut = new byte[60000];
+            System.arraycopy(t, 0, cut, 0, cut.length);
+            t = cut;
+        }
+        int n = Math.max(0, Math.min(255, laneCount));
+        ByteBuffer p = ByteBuffer.allocate(8 + t.length + n * 8).order(ByteOrder.LITTLE_ENDIAN);
+        p.put((byte) n).put((byte) recommendedLane);
+        p.putShort((short) crossWidth).putShort((short) crossHeight);
+        p.putShort((short) t.length).put(t);
+        for (int i = 0; i < n; i++) {
+            p.putInt(laneBack != null && i < laneBack.length ? laneBack[i] : 0);
+            p.putInt(laneFront != null && i < laneFront.length ? laneFront[i] : 0);
+        }
+        return frame(T_NAVI_AUX, seq, tMonoNs, p.array());
     }
 
     public static byte[] status(int seq, long tMonoNs, String text) {

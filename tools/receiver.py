@@ -16,11 +16,15 @@ HEADER = struct.Struct('<HBBIqII')
 MAGIC = 0xA55A
 VERSION = 1
 T_IMU, T_GNSS, T_NAVI, T_ROUTE, T_IMAGE, T_STATUS = 1, 2, 3, 4, 5, 6
+T_NAVI_STATE, T_NAVI_AUX = 7, 8
 T_PING, T_PONG = 0x10, 0x11
 NAMES = {
     T_IMU: 'imu', T_GNSS: 'gnss', T_NAVI: 'navi', T_ROUTE: 'route',
-    T_IMAGE: 'image', T_STATUS: 'status', T_PING: 'ping', T_PONG: 'pong',
+    T_IMAGE: 'image', T_STATUS: 'status', T_NAVI_STATE: 'navi_state',
+    T_NAVI_AUX: 'navi_aux', T_PING: 'ping', T_PONG: 'pong',
 }
+NAVI_STATES = ['idle', 'calculating', 'route_ready', 'navigating', 'paused', 'arrived', 'error']
+NAVI_MODES = ['none', 'gps', 'emulator', 'cruise']
 
 
 def make_frame(ftype, seq, t_mono_ns, payload):
@@ -59,6 +63,8 @@ class Recorder:
         self.t0 = time.time()
         self.last_gnss = None
         self.last_navi = None
+        self.last_navi_state = None
+        self.last_navi_aux = None
 
     def _file(self, name):
         if name not in self.files:
@@ -109,11 +115,21 @@ class Recorder:
                 self.last_navi = decode_navi(payload)
             except Exception:
                 pass
+        elif ftype == T_NAVI_STATE and len(payload) >= 28:
+            try:
+                self.last_navi_state = decode_navi_state(payload)
+            except Exception:
+                pass
+        elif ftype == T_NAVI_AUX and len(payload) >= 8:
+            try:
+                self.last_navi_aux = decode_navi_aux(payload)
+            except Exception:
+                pass
 
     def summary(self):
         dt = max(1e-3, time.time() - self.t0)
         parts = []
-        for t in (T_IMU, T_GNSS, T_NAVI, T_ROUTE, T_IMAGE, T_STATUS):
+        for t in (T_IMU, T_GNSS, T_NAVI, T_NAVI_STATE, T_NAVI_AUX, T_ROUTE, T_IMAGE, T_STATUS):
             n = self.counts.get(t, 0)
             if n:
                 parts.append('%s=%d(%.1f/s %.1fKB/s)' % (
@@ -148,6 +164,37 @@ def decode_navi(payload):
         'step_dist': step_d, 'step_time': step_t, 'link_dist': link_d,
         'path_dist': path_d, 'path_time': path_t,
         'cur_road': cur_road, 'next_road': next_road,
+    }
+
+
+def decode_navi_state(payload):
+    state, mode, plan_count, err, path_id, length, time_s, sel, _r0, _r1 = \
+        struct.unpack_from('<BBHiqiiBBH', payload, 0)
+    return {
+        'state': state, 'navi_type': mode, 'plan_count': plan_count,
+        'error_code': err, 'selected_path_id': path_id,
+        'route_length_m': length, 'route_time_s': time_s,
+        'selected_index': sel,
+    }
+
+
+def decode_navi_aux(payload):
+    lane_count, rec, cross_w, cross_h, tts_len = struct.unpack_from('<BBHHH', payload, 0)
+    off = 8
+    tts = payload[off:off + tts_len].decode('utf-8', 'ignore')
+    off += tts_len
+    back, front = [], []
+    for _ in range(lane_count):
+        if off + 8 > len(payload):
+            break
+        b, f = struct.unpack_from('<ii', payload, off)
+        back.append(b)
+        front.append(f)
+        off += 8
+    return {
+        'lane_count': lane_count, 'lane_recommended': rec,
+        'cross_width': cross_w, 'cross_height': cross_h,
+        'tts_text': tts, 'lane_back': back, 'lane_front': front,
     }
 
 
@@ -190,7 +237,8 @@ def recv_exact(conn, n):
 
 
 def tcp_conn_thread(rec, conn, addr):
-    conn.settimeout(5.0)
+    # 相机首帧前可能数秒无数据，超时不能太短，否则手机端写图时报 Broken pipe
+    conn.settimeout(60.0)
     try:
         while True:
             head = recv_exact(conn, 4)
@@ -255,6 +303,12 @@ def main():
                 n = rec.last_navi
                 print('[navi] %s -> %s step=%dm path=%dm icon=%d' % (
                     n['cur_road'], n['next_road'], n['step_dist'], n['path_dist'], n['icon']), flush=True)
+            if rec.last_navi_state:
+                st = rec.last_navi_state
+                st_name = NAVI_STATES[st['state']] if 0 <= st['state'] < len(NAVI_STATES) else str(st['state'])
+                print('[navi_state] %s mode=%s plans=%d len=%dm time=%ds' % (
+                    st_name, st['navi_type'], st['plan_count'], st['route_length_m'],
+                    st['route_time_s']), flush=True)
     except KeyboardInterrupt:
         pass
     finally:

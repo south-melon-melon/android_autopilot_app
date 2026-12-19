@@ -27,14 +27,17 @@
     color: #999; font-size: 14px; }
   #banner { background: #eef5ff; color: #0b3d91; font-weight: 700; font-size: 15px; padding: 8px 10px;
     border-radius: 3px; min-height: 38px; display: flex; align-items: center; }
+  #crossImg { max-width: 160px; max-height: 160px; border: 1px solid #bbb; margin: 4px 0 0; display: block; }
   #status { font-family: Consolas, "Courier New", monospace; font-size: 12px; line-height: 1.55;
     background: #fafafa; border: 1px solid #bbb; padding: 6px 8px; margin: 0; white-space: pre-wrap; word-break: break-all; }
-  canvas { display: block; }
+  canvas { display: block; max-width: 100%; height: auto; }
   @media (max-width: 1120px) {
     main { flex-direction: column; align-items: stretch; }
     .col-left, .col-right { width: 100%; flex: 1 1 auto; min-width: 0; }
     #camWrap, #camImg { width: 100%; max-width: 640px; height: auto; aspect-ratio: 16 / 9; }
     #camWrap { margin: 0; }
+    #status { font-size: 11px; }
+    .bar input { flex: 1 1 80px; min-width: 0; }
   }
 </style>
 </head>
@@ -52,6 +55,7 @@
       <input id="inTcp" placeholder="TCP" style="width:58px">
       <button onclick="androidStart()">启动采集</button>
       <button onclick="androidStop()">停止</button>
+      <button onclick="androidOpenNavi()">导航</button>
       <span style="width:8px"></span>
       <input id="inLat" class="wide" placeholder="目的地纬度">
       <input id="inLon" class="wide" placeholder="目的地经度">
@@ -71,6 +75,7 @@
   </div>
   <div class="col-right">
     <div id="banner">等待高德诱导信息</div>
+    <img id="crossImg" class="hidden" alt="路口放大">
     <div class="cap">状态面板（与手机调试面板同一套渲染代码）</div>
     <pre id="status"></pre>
     <div class="cap">全局路径与当前位置（GCJ-02 经纬度投影）</div>
@@ -119,6 +124,9 @@
     var lat = parseFloat(c.lat), lon = parseFloat(c.lon);
     if (!isFinite(lat) || !isFinite(lon)) { alert('目的地坐标格式错误'); return; }
     if (window.AndroidBridge) AndroidBridge.calculateRoute(lat, lon);
+  };
+  window.androidOpenNavi = function () {
+    if (window.AndroidBridge) AndroidBridge.openNavi();
   };
   window.previewCmd = function (action) {
     fetch('/cmd?action=' + encodeURIComponent(action), { cache: 'no-store' });
@@ -289,6 +297,34 @@
     }
     var a = s.amap || {};
     L.push('AMAP ' + (a.state || '-'));
+    var stNames = ['未算路', '算路中', '路线就绪', '导航中', '已暂停', '已到达', '出错'];
+    var mdNames = ['无', 'GPS', '模拟', '巡航'];
+    if (typeof a.navi_state === 'number') {
+      L.push('  状态 ' + (stNames[a.navi_state] || ('#' + a.navi_state)) +
+        '  方式=' + (mdNames[a.navi_mode] || a.navi_mode) +
+        '  语音=' + (a.voice_on ? '开' : '关') +
+        (num(a.error_code) ? ('  错误=' + num(a.error_code) + ' ' + (a.error_text || '')) : '') +
+        (num(a.dest_lat) ? ('  目的=' + num(a.dest_lat).toFixed(6) + ',' + num(a.dest_lon).toFixed(6)) : ''));
+    }
+    if (num(a.plan_count) > 0) {
+      var plans = a.plans || [];
+      var selIdx = num(a.selected_index, -1);
+      var planTexts = [];
+      for (var pi = 0; pi < plans.length; pi++) {
+        var pl = plans[pi];
+        planTexts.push((pi === selIdx ? '[已选]' : '') + '方案' + (pi + 1) + ' ' +
+          num(pl.length_m) + 'm/' + num(pl.time_s) + 's' +
+          (num(pl.lights) ? (' 灯' + num(pl.lights)) : '') +
+          (num(pl.toll) ? (' ' + num(pl.toll) + '元') : ''));
+      }
+      L.push('  方案 ' + planTexts.join(' | '));
+    }
+    if (num(a.lane_count) > 0) {
+      var rec = num(a.lane_recommended, -1);
+      L.push('  车道 ' + num(a.lane_count) + ' 条 推荐=' + (rec >= 0 ? (rec + 1) : '-') +
+        ' back=[' + (a.lane_back || []).join(',') + '] front=[' + (a.lane_front || []).join(',') + ']');
+    }
+    if (a.tts_text) L.push('  语音 "' + a.tts_text + '"');
     if (num(a.route_points) > 0) {
       L.push('  路径 点=' + num(a.route_points) + ' 长=' + num(a.route_length_m) + 'm 时=' +
         num(a.route_time_s) + 's navi=' + num(a.navi_count));
@@ -338,6 +374,15 @@
       img.style.display = 'none';
       ph.style.display = 'flex';
       ph.textContent = s.mode === 'android' && capturedStarted(s) ? (cam.state || '等待图像帧') : '等待图像帧';
+    }
+    var crossImg = $('crossImg');
+    var crossData = (s.amap && s.amap.cross_image) ? s.amap.cross_image : '';
+    if (crossData) {
+      crossImg.src = crossData;
+      crossImg.classList.remove('hidden');
+    } else {
+      crossImg.classList.add('hidden');
+      crossImg.removeAttribute('src');
     }
     $('status').textContent = buildStatus(s);
     drawPlots(s);

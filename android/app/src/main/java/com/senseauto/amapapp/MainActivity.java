@@ -48,6 +48,8 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // 提前初始化高德导航核心与隐私合规，保证导航页地图可用
+        AmapCollector.get(this);
 
         webView = new WebView(this);
         webView.setBackgroundColor(0xFFFFFFFF);
@@ -107,11 +109,18 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void calculateRoute(double lat, double lon) {
             ui.post(() -> {
-                CaptureService s = CaptureService.get();
-                if (s != null && s.amap != null) {
-                    s.amap.startRouteWithCurrent(lat, lon, PathPlanningStrategy.DRIVING_DEFAULT);
-                } else {
-                    Log.w(TAG, "calculateRoute: service not started");
+                AmapCollector core = AmapCollector.get(MainActivity.this);
+                core.startRouteWithCurrent(lat, lon, PathPlanningStrategy.DRIVING_MULTIPLE_ROUTES_DEFAULT);
+            });
+        }
+
+        @JavascriptInterface
+        public void openNavi() {
+            ui.post(() -> {
+                try {
+                    startActivity(new Intent(MainActivity.this, NaviActivity.class));
+                } catch (Throwable t) {
+                    Log.e(TAG, "openNavi", t);
                 }
             });
         }

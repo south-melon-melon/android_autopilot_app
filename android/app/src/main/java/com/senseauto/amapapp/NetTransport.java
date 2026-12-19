@@ -32,9 +32,11 @@ public final class NetTransport {
     private Socket tcp;
     private OutputStream tcpOut;
     private final ArrayBlockingQueue<byte[]> tcpQueue = new ArrayBlockingQueue<>(8);
-    private Thread udpRxThread, udpPingThread, tcpThread;
+    private final ArrayBlockingQueue<byte[]> udpQueue = new ArrayBlockingQueue<>(1024);
+    private Thread udpRxThread, udpPingThread, udpTxThread, tcpThread;
 
     public final AtomicLong udpSent = new AtomicLong();
+    public final AtomicLong udpDropped = new AtomicLong();
     public final AtomicLong tcpSent = new AtomicLong();
     public final AtomicLong tcpDropped = new AtomicLong();
     public volatile boolean tcpConnected = false;
@@ -61,9 +63,11 @@ public final class NetTransport {
         }
         udpRxThread = new Thread(this::udpRxLoop, "udp-rx");
         udpPingThread = new Thread(this::udpPingLoop, "udp-ping");
+        udpTxThread = new Thread(this::udpTxLoop, "udp-tx");
         tcpThread = new Thread(this::tcpLoop, "tcp-tx");
         udpRxThread.start();
         udpPingThread.start();
+        udpTxThread.start();
         tcpThread.start();
     }
 
@@ -73,6 +77,7 @@ public final class NetTransport {
         closeTcp();
         if (udpRxThread != null) udpRxThread.interrupt();
         if (udpPingThread != null) udpPingThread.interrupt();
+        if (udpTxThread != null) udpTxThread.interrupt();
         if (tcpThread != null) tcpThread.interrupt();
     }
 
@@ -85,17 +90,31 @@ public final class NetTransport {
                 tcpQueue.offer(frame);
             }
         } else {
-            sendUdp(frame);
+            // 高德回调在主线程，网络发送必须走后台线程，否则触发 NetworkOnMainThreadException
+            enqueueUdp(frame);
         }
     }
 
-    private void sendUdp(byte[] frame) {
-        try {
-            InetAddress addr = InetAddress.getByName(host);
-            udp.send(new DatagramPacket(frame, frame.length, addr, udpPort));
-            udpSent.incrementAndGet();
-        } catch (Exception e) {
-            lastError = "udp send: " + e;
+    private void enqueueUdp(byte[] frame) {
+        if (!udpQueue.offer(frame)) {
+            byte[] dropped = udpQueue.poll();
+            if (dropped != null) udpDropped.incrementAndGet();
+            udpQueue.offer(frame);
+        }
+    }
+
+    private void udpTxLoop() {
+        while (running) {
+            try {
+                byte[] frame = udpQueue.take();
+                InetAddress addr = InetAddress.getByName(host);
+                udp.send(new DatagramPacket(frame, frame.length, addr, udpPort));
+                udpSent.incrementAndGet();
+            } catch (InterruptedException e) {
+                return;
+            } catch (Exception e) {
+                if (running) lastError = "udp send: " + e;
+            }
         }
     }
 
@@ -103,7 +122,7 @@ public final class NetTransport {
         int seq = 0;
         while (running) {
             long t = TimeSource.nowNs();
-            sendUdp(Protocol.ping(seq++, t));
+            enqueueUdp(Protocol.ping(seq++, t));
             try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
         }
     }

@@ -22,7 +22,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from receiver import parse_frame, decode_navi, T_IMU, T_GNSS, T_NAVI, T_ROUTE, T_IMAGE, T_STATUS
+from receiver import (parse_frame, decode_navi, decode_navi_state, decode_navi_aux,
+                      T_IMU, T_GNSS, T_NAVI, T_ROUTE, T_IMAGE, T_STATUS,
+                      T_NAVI_STATE, T_NAVI_AUX, NAVI_STATES, NAVI_MODES)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEMO_DIR = os.path.join(ROOT, 'recordings', 'demo')
@@ -42,7 +44,8 @@ class Recording:
     def __init__(self, path):
         self.path = path
         self.files = {}
-        self.records = {k: [] for k in (T_IMU, T_GNSS, T_NAVI, T_ROUTE, T_IMAGE, T_STATUS)}
+        self.records = {k: [] for k in (T_IMU, T_GNSS, T_NAVI, T_ROUTE, T_IMAGE, T_STATUS,
+                                        T_NAVI_STATE, T_NAVI_AUX)}
         self.counts = {k: 0 for k in self.records}
         idx = os.path.join(path, 'index.jsonl')
         if not os.path.isfile(idx):
@@ -90,7 +93,8 @@ class Recording:
 
 
 def decode_small(rec):
-    out = {'imu': [], 'gnss': [], 'navi': [], 'route': [], 'status': []}
+    out = {'imu': [], 'gnss': [], 'navi': [], 'route': [], 'status': [],
+           'navi_state': [], 'navi_aux': []}
     for r in rec.records[T_IMU]:
         p = rec.read_frame(r)
         if p and len(p) >= 37:
@@ -121,6 +125,20 @@ def decode_small(rec):
                 pts.append((lat, lon))
                 off += 16
             out['route'].append((r['t_mono_ns'], {'path_id': path_id, 'rev': rev, 'pts': pts}))
+    for r in rec.records[T_NAVI_STATE]:
+        p = rec.read_frame(r)
+        if p and len(p) >= 28:
+            try:
+                out['navi_state'].append((r['t_mono_ns'], decode_navi_state(p)))
+            except Exception:
+                pass
+    for r in rec.records[T_NAVI_AUX]:
+        p = rec.read_frame(r)
+        if p and len(p) >= 8:
+            try:
+                out['navi_aux'].append((r['t_mono_ns'], decode_navi_aux(p)))
+            except Exception:
+                pass
     return out
 
 
@@ -234,6 +252,41 @@ class Playback:
         imu_vals = self._last(self.small['imu'], t_abs)
         gnss_vals = self._last(self.small['gnss'], t_abs)
         navi_vals = self._last(self.small['navi'], t_abs)
+        ns_vals = self._last(self.small['navi_state'], t_abs)
+        aux_vals = self._last(self.small['navi_aux'], t_abs)
+
+        amap_state = '算路成功' if self.route_pts else '未加载路径'
+        if ns_vals:
+            amap_state = NAVI_STATES[ns_vals['state']] if 0 <= ns_vals['state'] < len(NAVI_STATES) else str(ns_vals['state'])
+        amap = {
+            'state': amap_state,
+            'route_points': len(self.route_pts),
+            'route_length_m': ns_vals['route_length_m'] if ns_vals and ns_vals['route_length_m'] else self.route_length_m,
+            'route_time_s': ns_vals['route_time_s'] if ns_vals else 0,
+            'navi_count': rec.counts[T_NAVI],
+            'navi_state': ns_vals['state'] if ns_vals else None,
+            'navi_mode': ns_vals['navi_type'] if ns_vals else 0,
+            'error_code': ns_vals['error_code'] if ns_vals else 0,
+            'plan_count': ns_vals['plan_count'] if ns_vals else 0,
+            'selected_index': ns_vals['selected_index'] if ns_vals else 0xFF,
+            'dest_lat': 0, 'dest_lon': 0,
+            'tts_text': aux_vals['tts_text'] if aux_vals else '',
+            'voice_on': True,
+            'lane_count': aux_vals['lane_count'] if aux_vals else 0,
+            'lane_recommended': aux_vals['lane_recommended'] if aux_vals else 0xFF,
+            'lane_back': aux_vals['lane_back'] if aux_vals else [],
+            'lane_front': aux_vals['lane_front'] if aux_vals else [],
+            'cross_width': aux_vals['cross_width'] if aux_vals else 0,
+            'cross_height': aux_vals['cross_height'] if aux_vals else 0,
+            'cross_image': '',
+            'plans': [],
+        }
+        if ns_vals and ns_vals['route_length_m'] > 0:
+            amap['plans'].append({
+                'route_id': 0, 'path_id': ns_vals['selected_path_id'],
+                'length_m': ns_vals['route_length_m'], 'time_s': ns_vals['route_time_s'],
+                'toll': 0, 'lights': 0, 'label': '', 'selected': True,
+            })
 
         snap = {
             'mode': 'preview',
@@ -248,13 +301,7 @@ class Playback:
             'navi': None,
             'cam': {'state': '回放', 'info': '1280x720 灰度', 'in': rec.counts[T_IMAGE],
                     'sent': rec.counts[T_IMAGE], 'skipped': 0, 'image': image_url},
-            'amap': {
-                'state': '算路成功' if self.route_pts else '未加载路径',
-                'route_points': len(self.route_pts),
-                'route_length_m': self.route_length_m,
-                'route_time_s': 0,
-                'navi_count': rec.counts[T_NAVI],
-            },
+            'amap': amap,
             'plots': {
                 'imu_t': self.imu_t, 'imu_ax': self.imu_ax, 'imu_gz': self.imu_gz,
                 'gnss_t': self.gnss_t, 'gnss_speed': self.gnss_speed,
