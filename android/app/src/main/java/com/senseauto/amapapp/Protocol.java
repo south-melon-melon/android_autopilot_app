@@ -1,0 +1,121 @@
+package com.senseauto.amapapp;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.zip.CRC32;
+
+/** 帧编码。小端序，帧头 24 字节，CRC32 覆盖帧头前 20 字节与载荷。 */
+public final class Protocol {
+    public static final int MAGIC = 0xA55A;
+    public static final byte VERSION = 1;
+    public static final int HEADER_LEN = 24;
+
+    public static final byte T_IMU = 0x01;
+    public static final byte T_GNSS = 0x02;
+    public static final byte T_NAVI = 0x03;
+    public static final byte T_ROUTE = 0x04;
+    public static final byte T_IMAGE = 0x05;
+    public static final byte T_STATUS = 0x06;
+    public static final byte T_PING = 0x10;
+    public static final byte T_PONG = 0x11;
+
+    private Protocol() {}
+
+    public static byte[] frame(byte type, int seq, long tMonoNs, byte[] payload) {
+        ByteBuffer b = ByteBuffer.allocate(HEADER_LEN + payload.length).order(ByteOrder.LITTLE_ENDIAN);
+        b.putShort((short) MAGIC);
+        b.put(VERSION);
+        b.put(type);
+        b.putInt(seq);
+        b.putLong(tMonoNs);
+        b.putInt(payload.length);
+        CRC32 crc = new CRC32();
+        crc.update(b.array(), 0, 20);
+        crc.update(payload, 0, payload.length);
+        b.putInt((int) crc.getValue());
+        b.put(payload);
+        return b.array();
+    }
+
+    /**
+     * IMU 帧：6 轴原始量 + 姿态（heading/roll/pitch，度，手机机体系）。
+     * flags: bit0 含磁力计；bit1-2 姿态来源（0 无、1 旋转矢量、2 加计+磁力、3 仅加计）。
+     */
+    public static byte[] imu(int seq, long tMonoNs, float ax, float ay, float az,
+                             float gx, float gy, float gz,
+                             boolean hasMag, int attitudeSrc,
+                             float heading, float roll, float pitch,
+                             float mx, float my, float mz) {
+        int flags = (hasMag ? 1 : 0) | ((attitudeSrc & 3) << 1);
+        ByteBuffer p = ByteBuffer.allocate(6 * 4 + 1 + 12 + (hasMag ? 12 : 0)).order(ByteOrder.LITTLE_ENDIAN);
+        p.putFloat(ax).putFloat(ay).putFloat(az);
+        p.putFloat(gx).putFloat(gy).putFloat(gz);
+        p.put((byte) flags).putFloat(heading).putFloat(roll).putFloat(pitch);
+        if (hasMag) p.putFloat(mx).putFloat(my).putFloat(mz);
+        return frame(T_IMU, seq, tMonoNs, p.array());
+    }
+
+    public static byte[] gnss(int seq, long tMonoNs, long utcMs, double lat, double lon,
+                              float alt, float speed, float course,
+                              float hAcc, float vAcc, float speedAcc, float courseAcc,
+                              int satellites, int fixState) {
+        ByteBuffer p = ByteBuffer.allocate(54).order(ByteOrder.LITTLE_ENDIAN);
+        p.putLong(utcMs).putDouble(lat).putDouble(lon);
+        p.putFloat(alt).putFloat(speed).putFloat(course);
+        p.putFloat(hAcc).putFloat(vAcc).putFloat(speedAcc).putFloat(courseAcc);
+        p.put((byte) satellites).put((byte) fixState);
+        return frame(T_GNSS, seq, tMonoNs, p.array());
+    }
+
+    public static byte[] navi(int seq, long tMonoNs,
+                              int curStep, int curLink, int iconType,
+                              int stepRetainDist, int stepRetainTime, int linkRetainDist,
+                              int pathRetainDist, int pathRetainTime,
+                              String curRoad, String nextRoad) {
+        byte[] a = safe(curRoad);
+        byte[] c = safe(nextRoad);
+        ByteBuffer p = ByteBuffer.allocate(26 + 4 + a.length + c.length).order(ByteOrder.LITTLE_ENDIAN);
+        p.putShort((short) curStep).putShort((short) curLink).putShort((short) iconType);
+        p.putInt(stepRetainDist).putInt(stepRetainTime).putInt(linkRetainDist);
+        p.putInt(pathRetainDist).putInt(pathRetainTime);
+        p.putShort((short) a.length).put(a);
+        p.putShort((short) c.length).put(c);
+        return frame(T_NAVI, seq, tMonoNs, p.array());
+    }
+
+    public static byte[] route(int seq, long tMonoNs, long pathId, int revision,
+                               double[] lat, double[] lon, int from, int count) {
+        ByteBuffer p = ByteBuffer.allocate(8 + 4 + 1 + 4 + 2 + 2 + count * 16).order(ByteOrder.LITTLE_ENDIAN);
+        p.putLong(pathId).putInt(revision).put((byte) 1); // 1 = GCJ-02
+        p.putInt(count).putShort((short) 0).putShort((short) 1);
+        for (int i = 0; i < count; i++) {
+            p.putDouble(lat[from + i]).putDouble(lon[from + i]);
+        }
+        return frame(T_ROUTE, seq, tMonoNs, p.array());
+    }
+
+    public static byte[] image(int seq, long tMonoNs, int frameId, long tExposureNs,
+                               long exposureNs, int sensitivity, int width, int height,
+                               byte[] gray) {
+        ByteBuffer p = ByteBuffer.allocate(4 + 8 + 8 + 4 + 2 + 2 + 1 + 2 + 2 + gray.length)
+                .order(ByteOrder.LITTLE_ENDIAN);
+        p.putInt(frameId).putLong(tExposureNs).putLong(exposureNs).putInt(sensitivity);
+        p.putShort((short) width).putShort((short) height).put((byte) 1);
+        p.putShort((short) 0).putShort((short) 1);
+        p.put(gray);
+        return frame(T_IMAGE, seq, tMonoNs, p.array());
+    }
+
+    public static byte[] status(int seq, long tMonoNs, String text) {
+        return frame(T_STATUS, seq, tMonoNs, text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static byte[] ping(int seq, long tMonoNs) {
+        return frame(T_PING, seq, tMonoNs, new byte[0]);
+    }
+
+    private static byte[] safe(String s) {
+        return s == null ? new byte[0] : s.getBytes(StandardCharsets.UTF_8);
+    }
+}

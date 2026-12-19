@@ -1,0 +1,95 @@
+apply plugin: 'com.android.application'
+
+// 从项目根 .env 读取高德 key，亦可 -PamapKey=xxx 覆盖
+def env = [:]
+def envFile = rootProject.file('../.env')
+if (envFile.exists()) {
+    envFile.eachLine('UTF-8') { line ->
+        def s = line.trim()
+        if (s && !s.startsWith('#') && s.contains('=')) {
+            def i = s.indexOf('=')
+            def k = s.substring(0, i).trim()
+            def v = s.substring(i + 1).trim().replaceAll(/^"|"$/, '').replaceAll(/^'|'$/, '').trim()
+            env[k] = v
+        }
+    }
+}
+def amapKey = project.findProperty('amapKey') ?: env['amap_andriod_key'] ?: ''
+
+def signingPath = env['amap_keystore_path']
+def signingStorePassword = env['amap_store_password']
+def signingAlias = env['amap_key_alias']
+def signingKeyPassword = env['amap_key_password']
+def signingValues = [signingPath, signingStorePassword, signingAlias, signingKeyPassword]
+def useLocalSigning = signingValues.every { it }
+if (!useLocalSigning && signingValues.any { it }) {
+    throw new GradleException('Fill in all four Android signing settings in .env, or leave all empty.')
+}
+
+android {
+    namespace 'com.senseauto.amapapp'
+    compileSdk 33
+    buildToolsVersion "33.0.2"
+
+    defaultConfig {
+        // 与高德控制台登记的 PackageName 一致
+        applicationId "com.test.sdk"
+        minSdk 26
+        targetSdk 33
+        versionCode 1
+        versionName "0.1"
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+
+        manifestPlaceholders = [amapKey: amapKey]
+    }
+
+    if (useLocalSigning) {
+        signingConfigs {
+            fixed {
+                storeFile rootProject.file(signingPath)
+                storePassword signingStorePassword
+                keyAlias signingAlias
+                keyPassword signingKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            if (useLocalSigning) signingConfig signingConfigs.fixed
+        }
+        release {
+            if (useLocalSigning) signingConfig signingConfigs.fixed
+            minifyEnabled false
+        }
+    }
+
+    packagingOptions {
+        resources {
+            excludes += ['META-INF/**', 'META-INF/LICENSE*', 'META-INF/NOTICE*', 'META-INF/*.kotlin_module']
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+
+    sourceSets {
+        main {
+            assets.srcDirs += ['../../shared']
+        }
+    }
+}
+
+dependencies {
+    implementation fileTree(dir: 'libs', include: ['*.jar'])
+}

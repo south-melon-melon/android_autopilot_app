@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>高德导航数据采集面板</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #fff; color: #1a1a1a;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; }
+  header { background: #f4f4f4; padding: 6px 10px; border-bottom: 1px solid #ddd; }
+  .bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+  #title { font-weight: 700; font-size: 14px; margin-right: auto; }
+  button { font-size: 13px; padding: 4px 10px; border: 1px solid #bbb; background: #fff; border-radius: 4px; cursor: pointer; }
+  button:hover { background: #eef3ff; }
+  input { font-size: 12px; padding: 3px 5px; border: 1px solid #bbb; border-radius: 3px; width: 90px; }
+  input.wide { width: 120px; }
+  .hidden { display: none !important; }
+  main { display: flex; align-items: flex-start; gap: 14px; padding: 10px; max-width: 1220px; margin: 0 auto; }
+  .col-left { width: 660px; flex: 0 0 660px; }
+  .col-right { flex: 1 1 460px; min-width: 440px; }
+  .cap { color: #555; font-size: 12px; margin: 8px 0 3px; }
+  .frame { border: 1px solid #bbb; background: #fff; }
+  #camWrap { position: relative; width: 640px; height: 360px; background: #111; margin: 0 auto; }
+  #camImg { width: 640px; height: 360px; display: block; object-fit: contain; }
+  #camPlaceholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #999; font-size: 14px; }
+  #banner { background: #eef5ff; color: #0b3d91; font-weight: 700; font-size: 15px; padding: 8px 10px;
+    border-radius: 3px; min-height: 38px; display: flex; align-items: center; }
+  #status { font-family: Consolas, "Courier New", monospace; font-size: 12px; line-height: 1.55;
+    background: #fafafa; border: 1px solid #bbb; padding: 6px 8px; margin: 0; white-space: pre-wrap; word-break: break-all; }
+  canvas { display: block; }
+  @media (max-width: 1120px) {
+    main { flex-direction: column; align-items: stretch; }
+    .col-left, .col-right { width: 100%; flex: 1 1 auto; min-width: 0; }
+    #camWrap, #camImg { width: 100%; max-width: 640px; height: auto; aspect-ratio: 16 / 9; }
+    #camWrap { margin: 0; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <span id="title">未加载</span>
+    <div id="ctrlPreview" class="hidden">
+      <button id="btnPause" onclick="previewCmd('toggle')">暂停</button>
+      <button onclick="previewCmd('restart')">重播</button>
+    </div>
+    <div id="ctrlAndroid" class="hidden bar">
+      <input id="inHost" class="wide" placeholder="目标 IP">
+      <input id="inUdp" placeholder="UDP" style="width:58px">
+      <input id="inTcp" placeholder="TCP" style="width:58px">
+      <button onclick="androidStart()">启动采集</button>
+      <button onclick="androidStop()">停止</button>
+      <span style="width:8px"></span>
+      <input id="inLat" class="wide" placeholder="目的地纬度">
+      <input id="inLon" class="wide" placeholder="目的地经度">
+      <button onclick="androidRoute()">算路</button>
+    </div>
+  </div>
+</header>
+<main>
+  <div class="col-left">
+    <div class="cap">前视相机（主摄 1280×720 灰度，5 Hz，显示 640×360）</div>
+    <div id="camWrap" class="frame">
+      <img id="camImg" alt="">
+      <div id="camPlaceholder">等待图像帧</div>
+    </div>
+    <div class="cap">IMU 与车速曲线（蓝=ax 加速度 m/s²；紫=gz 角速度 rad/s；绿=GNSS 速度 m/s）</div>
+    <canvas id="plotCanvas" width="640" height="230" class="frame"></canvas>
+  </div>
+  <div class="col-right">
+    <div id="banner">等待高德诱导信息</div>
+    <div class="cap">状态面板（与手机调试面板同一套渲染代码）</div>
+    <pre id="status"></pre>
+    <div class="cap">全局路径与当前位置（GCJ-02 经纬度投影）</div>
+    <canvas id="routeCanvas" width="460" height="250" class="frame"></canvas>
+  </div>
+</main>
+<script>
+(function () {
+  'use strict';
+  var lastState = null;
+
+  function $(id) { return document.getElementById(id); }
+  function num(v, d) { return (typeof v === 'number' && isFinite(v)) ? v : (d || 0); }
+  function f1(v) { return num(v).toFixed(1); }
+  function f2(v) { return (num(v) >= 0 ? '+' : '') + num(v).toFixed(2); }
+  function f3(v) { return (num(v) >= 0 ? '+' : '') + num(v).toFixed(3); }
+
+  function initControls() {
+    var cfg = {};
+    try { cfg = JSON.parse(localStorage.getItem('nav_cfg') || '{}'); } catch (e) { cfg = {}; }
+    $('inHost').value = cfg.host || '192.168.1.100';
+    $('inUdp').value = cfg.udp || 9100;
+    $('inTcp').value = cfg.tcp || 9101;
+    $('inLat').value = cfg.lat || '30.443662';
+    $('inLon').value = cfg.lon || '114.082832';
+  }
+
+  function saveControls() {
+    var cfg = {
+      host: $('inHost').value.trim(), udp: parseInt($('inUdp').value, 10) || 9100,
+      tcp: parseInt($('inTcp').value, 10) || 9101, lat: $('inLat').value.trim(), lon: $('inLon').value.trim()
+    };
+    try { localStorage.setItem('nav_cfg', JSON.stringify(cfg)); } catch (e) {}
+    return cfg;
+  }
+
+  window.androidStart = function () {
+    var c = saveControls();
+    if (window.AndroidBridge) AndroidBridge.startCapture(c.host, c.udp, c.tcp);
+  };
+  window.androidStop = function () {
+    if (window.AndroidBridge) AndroidBridge.stopCapture();
+  };
+  window.androidRoute = function () {
+    var c = saveControls();
+    var lat = parseFloat(c.lat), lon = parseFloat(c.lon);
+    if (!isFinite(lat) || !isFinite(lon)) { alert('目的地坐标格式错误'); return; }
+    if (window.AndroidBridge) AndroidBridge.calculateRoute(lat, lon);
+  };
+  window.previewCmd = function (action) {
+    fetch('/cmd?action=' + encodeURIComponent(action), { cache: 'no-store' });
+  };
+
+  function setMode(mode) {
+    $('ctrlPreview').classList.toggle('hidden', mode !== 'preview');
+    $('ctrlAndroid').classList.toggle('hidden', mode !== 'android');
+  }
+
+  function drawPlots(s) {
+    var cv = $('plotCanvas'), ctx = cv.getContext('2d');
+    var W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+    var padL = 36, padR = 8, ph = 68, gap = 7, top = 6;
+    var plotW = W - padL - padR;
+    var p = s.plots || {};
+    var dur = Math.max(1e-3, num(p.duration, 1));
+    var cursorT = num(p.cursor_t, 0);
+    var panels = [
+      { name: 'ax (m/s^2)', color: '#1f5fbf', ts: p.imu_t || [], vs: p.imu_ax || [] },
+      { name: 'gz (rad/s)', color: '#7a3fa8', ts: p.imu_t || [], vs: p.imu_gz || [] },
+      { name: 'speed (m/s)', color: '#2e8b57', ts: p.gnss_t || [], vs: p.gnss_speed || [] }
+    ];
+    for (var i = 0; i < panels.length; i++) {
+      var pn = panels[i];
+      var y0 = top + i * (ph + gap), y1 = y0 + ph;
+      ctx.strokeStyle = '#e2e2e2'; ctx.lineWidth = 1;
+      ctx.strokeRect(padL + 0.5, y0 + 0.5, plotW - 1, ph - 1);
+      var vmin = Infinity, vmax = -Infinity, n = Math.min(pn.ts.length, pn.vs.length);
+      for (var j = 0; j < n; j++) {
+        var v = pn.vs[j];
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
+      }
+      if (!isFinite(vmin)) { vmin = -1; vmax = 1; }
+      if (vmax - vmin < 1e-6) { vmin -= 1; vmax += 1; }
+      var padv = (vmax - vmin) * 0.12; vmin -= padv; vmax += padv;
+      ctx.fillStyle = pn.color; ctx.font = '10px Consolas, monospace';
+      ctx.fillText(pn.name, padL + 4, y0 + 11);
+      ctx.fillStyle = '#888';
+      ctx.textAlign = 'right';
+      ctx.fillText('[' + vmin.toFixed(2) + ', ' + vmax.toFixed(2) + ']', padL + plotW - 4, y0 + 11);
+      ctx.textAlign = 'left';
+      if (n >= 2) {
+        ctx.beginPath();
+        ctx.strokeStyle = pn.color; ctx.lineWidth = 1.2;
+        var step = Math.max(1, Math.floor(n / 1200));
+        var started = false;
+        for (var k = 0; k < n; k += step) {
+          var tt = pn.ts[k];
+          if (tt < 0 || tt > dur) continue;
+          var x = padL + (tt / dur) * plotW;
+          var kk = (pn.vs[k] - vmin) / (vmax - vmin);
+          if (kk < 0) kk = 0; if (kk > 1) kk = 1;
+          var y = y1 - kk * ph;
+          if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
+        }
+        if (started) ctx.stroke();
+      } else {
+        ctx.fillStyle = '#aaa'; ctx.font = '11px "Microsoft YaHei UI", sans-serif';
+        ctx.fillText('无数据', padL + 12, y0 + ph / 2 + 4);
+      }
+    }
+    if (cursorT >= 0 && cursorT <= dur) {
+      var cx = padL + (cursorT / dur) * plotW;
+      ctx.strokeStyle = '#e03c31'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(cx, top); ctx.lineTo(cx, top + 3 * ph + 2 * gap); ctx.stroke();
+    }
+  }
+
+  function drawRoute(s) {
+    var cv = $('routeCanvas'), ctx = cv.getContext('2d');
+    var W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+    var r = s.route || {};
+    var pts = r.points || [];
+    if (pts.length < 2) {
+      ctx.fillStyle = '#999'; ctx.font = '13px "Microsoft YaHei UI", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('无路径数据', W / 2, H / 2);
+      ctx.textAlign = 'left';
+      return;
+    }
+    var latMin = Infinity, latMax = -Infinity, lonMin = Infinity, lonMax = -Infinity;
+    for (var i = 0; i < pts.length; i++) {
+      var la = pts[i][0], lo = pts[i][1];
+      if (la < latMin) latMin = la; if (la > latMax) latMax = la;
+      if (lo < lonMin) lonMin = lo; if (lo > lonMax) lonMax = lo;
+    }
+    var pad = 26, w = W - 2 * pad, h = H - 2 * pad;
+    var dlat = Math.max(1e-6, latMax - latMin), dlon = Math.max(1e-6, lonMax - lonMin);
+    var scale = Math.min(w / dlon, h / dlat);
+    var ox = pad + (w - dlon * scale) / 2, oy = pad + (h - dlat * scale) / 2;
+    function px(lat, lon) { return [ox + (lon - lonMin) * scale, oy + (latMax - lat) * scale]; }
+    ctx.beginPath();
+    for (var j = 0; j < pts.length; j++) {
+      var xy = px(pts[j][0], pts[j][1]);
+      if (j === 0) ctx.moveTo(xy[0], xy[1]); else ctx.lineTo(xy[0], xy[1]);
+    }
+    ctx.strokeStyle = '#1f5fbf'; ctx.lineWidth = 3; ctx.lineJoin = 'round'; ctx.stroke();
+    var a = px(pts[0][0], pts[0][1]), b = px(pts[pts.length - 1][0], pts[pts.length - 1][1]);
+    ctx.fillStyle = '#2e8b57'; ctx.beginPath(); ctx.arc(a[0], a[1], 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#e03c31'; ctx.beginPath(); ctx.arc(b[0], b[1], 4, 0, Math.PI * 2); ctx.fill();
+    ctx.font = '11px "Microsoft YaHei UI", sans-serif';
+    ctx.fillStyle = '#2e8b57'; ctx.fillText('起点', a[0] + 7, a[1] + 4);
+    ctx.fillStyle = '#e03c31'; ctx.fillText('终点', b[0] + 7, b[1] + 4);
+    var pos = r.pos;
+    if (pos && pos.length === 2) {
+      var q = px(pos[0], pos[1]);
+      var clamped = (pos[0] >= latMin && pos[0] <= latMax && pos[1] >= lonMin && pos[1] <= lonMax);
+      if (clamped) {
+        ctx.fillStyle = '#ff8c00'; ctx.strokeStyle = '#7a3f00'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(q[0], q[1], 5.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        if (typeof r.heading === 'number' && isFinite(r.heading)) {
+          var rad = r.heading * Math.PI / 180;
+          var dx = Math.sin(rad) * 18, dy = -Math.cos(rad) * 18;
+          ctx.strokeStyle = '#7a3f00'; ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.moveTo(q[0], q[1]); ctx.lineTo(q[0] + dx, q[1] + dy); ctx.stroke();
+        }
+      }
+    }
+  }
+
+  function buildStatus(s) {
+    var L = [];
+    var h = s.header || {};
+    if (s.mode === 'preview') {
+      L.push('回放 ' + (h.source || '-') + '  t=' + num(h.time_s).toFixed(2) + 's / ' + num(h.duration_s).toFixed(2) + 's');
+      L.push('链路 模拟回放（UDP 小帧 / TCP 图像与路径）');
+    } else {
+      var k = s.link || {};
+      L.push('模式 实时采集  t=' + num(h.time_s).toFixed(2) + 's');
+      L.push('链路 ' + (k.host || '') + ':' + num(k.udp_port) + '/' + num(k.tcp_port) +
+        '  UDP发=' + num(k.udp_sent) + ' TCP连=' + (k.tcp_connected ? 'true' : 'false') +
+        ' TCP发=' + num(k.tcp_sent) + ' 丢=' + num(k.tcp_drop) +
+        ' 偏移=' + f1(k.offset_ms) + 'ms RTT=' + f1(k.rtt_ms) + 'ms');
+      if (k.error) L.push('链路错误: ' + k.error);
+    }
+    var c = s.counts || {};
+    L.push('帧数 imu=' + num(c.imu) + ' gnss=' + num(c.gnss) + ' navi=' + num(c.navi) +
+      ' image=' + num(c.image) + ' route=' + num(c.route));
+    if (s.imu) {
+      L.push('IMU  a=(' + f2(s.imu.ax) + ',' + f2(s.imu.ay) + ',' + f2(s.imu.az) + ') m/s^2' +
+        '  g=(' + f3(s.imu.gx) + ',' + f3(s.imu.gy) + ',' + f3(s.imu.gz) + ') rad/s');
+      var srcNames = ['无', '旋转矢量', '加计+磁力', '仅加计'];
+      var src = num(s.imu.attitude_src, 0);
+      L.push('ATT  heading=' + f1(s.imu.heading) + '°  roll=' + f1(s.imu.roll) +
+        '°  pitch=' + f1(s.imu.pitch) + '°  src=' + (srcNames[src] || ('#' + src)));
+    } else {
+      L.push('IMU  （无数据）');
+    }
+    if (s.gnss) {
+      L.push('GNSS lat=' + num(s.gnss.lat).toFixed(6) + ' lon=' + num(s.gnss.lon).toFixed(6));
+      L.push('     v=' + num(s.gnss.speed).toFixed(2) + ' m/s  hdg=' + f1(s.gnss.course) +
+        '°  acc=' + f1(s.gnss.acc) + ' m  sat=' + num(s.gnss.sats));
+    } else {
+      L.push('GNSS （无数据）');
+    }
+    var cam = s.cam || {};
+    if (s.mode === 'preview') {
+      L.push('CAM  5 Hz 1280x720 灰度  已接入 ' + num(c.image) + ' 帧');
+    } else {
+      L.push('CAM  ' + (cam.state || '-') + ' ' + (cam.info || '') +
+        ' 进=' + num(cam['in']) + ' 发=' + num(cam.sent) + ' 略=' + num(cam.skipped));
+    }
+    var a = s.amap || {};
+    L.push('AMAP ' + (a.state || '-'));
+    if (num(a.route_points) > 0) {
+      L.push('  路径 点=' + num(a.route_points) + ' 长=' + num(a.route_length_m) + 'm 时=' +
+        num(a.route_time_s) + 's navi=' + num(a.navi_count));
+    }
+    if (s.navi) {
+      L.push('  诱导 路=' + (s.navi.cur_road || '-') + ' -> ' + (s.navi.next_road || '-') +
+        ' 剩余=' + num(s.navi.path_retain_m) + 'm 段余=' + num(s.navi.step_retain_m) + 'm icon=' + num(s.navi.icon));
+    } else {
+      L.push('  诱导 （无实时诱导）');
+    }
+    if (s.mode === 'android') {
+      L.push('  高德定位 lat=' + num(a.loc_lat).toFixed(6) + ' lon=' + num(a.loc_lon).toFixed(6) +
+        ' v=' + num(a.loc_speed).toFixed(2) + ' hdg=' + f1(a.loc_bearing) + ' acc=' + f1(a.loc_acc));
+    }
+    return L.join('\n');
+  }
+
+  window.updatePanel = function (s) {
+    if (!s) return;
+    lastState = s;
+    setMode(s.mode || 'preview');
+    var h = s.header || {};
+    var c = s.counts || {};
+    if (s.mode === 'preview') {
+      $('title').textContent = (h.source || '未加载') + '   时长 ' + num(h.duration_s).toFixed(1) + 's' +
+        '   imu=' + num(c.imu) + ' gnss=' + num(c.gnss) + ' navi=' + num(c.navi) +
+        ' image=' + num(c.image) + ' route=' + num(c.route);
+      $('btnPause').textContent = s.paused ? '继续' : '暂停';
+    } else {
+      $('title').textContent = '高德导航数据采集（安卓实时）  t=' + num(h.time_s).toFixed(2) + 's';
+    }
+    var navi = s.navi;
+    if (navi) {
+      $('banner').textContent = '▶  ' + (navi.cur_road || '-') + ' → ' + (navi.next_road || '-') +
+        '    本段剩余 ' + num(navi.step_retain_m) + 'm    全程剩余 ' + num(navi.path_retain_m) +
+        'm    icon=' + num(navi.icon);
+    } else {
+      $('banner').textContent = '等待高德诱导信息';
+    }
+    var cam = s.cam || {};
+    var img = $('camImg'), ph = $('camPlaceholder');
+    if (cam.image) {
+      img.src = cam.image;
+      img.style.display = 'block';
+      ph.style.display = 'none';
+    } else {
+      img.style.display = 'none';
+      ph.style.display = 'flex';
+      ph.textContent = s.mode === 'android' && capturedStarted(s) ? (cam.state || '等待图像帧') : '等待图像帧';
+    }
+    $('status').textContent = buildStatus(s);
+    drawPlots(s);
+    drawRoute(s);
+  };
+
+  function capturedStarted(s) {
+    var c = s.counts || {};
+    return num(c.image) > 0 || (s.cam && s.cam.state && s.cam.state !== '未启动');
+  }
+
+  // 桌面预览：从本地 HTTP 服务轮询快照；安卓 WebView 由原生主动调用 updatePanel
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    setInterval(function () {
+      fetch('/snapshot', { cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(window.updatePanel)
+        .catch(function () {});
+    }, 200);
+  }
+
+  // 初始空快照，避免页面空白
+  initControls();
+  window.updatePanel({
+    mode: 'preview', paused: false,
+    header: { source: '未加载', time_s: 0, duration_s: 0 },
+    counts: { imu: 0, gnss: 0, navi: 0, image: 0, route: 0 },
+    plots: { imu_t: [], imu_ax: [], imu_gz: [], gnss_t: [], gnss_speed: [], cursor_t: 0, duration: 1 },
+    route: { points: [] }
+  });
+})();
+</script>
+</body>
+</html>
