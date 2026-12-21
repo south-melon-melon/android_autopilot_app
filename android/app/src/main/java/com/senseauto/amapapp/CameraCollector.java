@@ -3,7 +3,10 @@ package com.senseauto.amapapp;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.ImageFormat;
+import android.graphics.Rect;
+import android.graphics.YuvImage;
 import android.util.Base64;
 import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraCaptureSession;
@@ -29,7 +32,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
-/** 主摄 1280x720 Y 平面灰度，5 Hz 抽帧发送。 */
+/** 主摄 1280x720 彩色 JPEG（fmt=2），5 Hz 抽帧发送。 */
 @SuppressLint("MissingPermission")
 public final class CameraCollector {
     private static final String TAG = "CameraCollector";
@@ -37,6 +40,7 @@ public final class CameraCollector {
     private static final long SEND_INTERVAL_NS = 1_000_000_000L / SEND_HZ;
     private static final long DEFAULT_EXPOSURE_NS = 5_000_000L;
     private static final int DEFAULT_ISO = 200;
+    private static final int JPEG_QUALITY = 70;
 
     private final Context ctx;
     private final NetTransport tx;
@@ -48,7 +52,7 @@ public final class CameraCollector {
     private ImageReader reader;
     private int width, height;
     private boolean manual = false;
-    private boolean awbOffSupported = false;
+    private boolean awbAutoSupported = false;
     private volatile long exposureNs = DEFAULT_EXPOSURE_NS;
     private volatile int sensitivity = DEFAULT_ISO;
 
@@ -125,7 +129,7 @@ public final class CameraCollector {
                 int[] awbModes = ch.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES);
                 if (awbModes != null) {
                     for (int m : awbModes) {
-                        if (m == CaptureRequest.CONTROL_AWB_MODE_OFF) awbOffSupported = true;
+                        if (m == CaptureRequest.CONTROL_AWB_MODE_AUTO) awbAutoSupported = true;
                     }
                 }
             }
@@ -177,8 +181,8 @@ public final class CameraCollector {
                 req.set(CaptureRequest.SENSOR_SENSITIVITY, sensitivity);
                 req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
                 req.set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f);
-                if (awbOffSupported) {
-                    req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF);
+                if (awbAutoSupported) {
+                    req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
                 }
             } else {
                 req.set(CaptureRequest.CONTROL_AF_MODE, afMode);
@@ -232,23 +236,17 @@ public final class CameraCollector {
                 return;
             }
             lastSendNs = now;
-            Image.Plane plane = img.getPlanes()[0];
-            ByteBuffer buf = plane.getBuffer();
-            int rowStride = plane.getRowStride();
-            byte[] gray = new byte[width * height];
-            buf.rewind();
-            for (int y = 0; y < height; y++) {
-                int off = y * rowStride;
-                if (off + width > buf.limit()) break;
-                buf.position(off);
-                buf.get(gray, y * width, width);
-            }
+            byte[] nv21 = toNv21(img);
             long tExposure = TimeSource.sensorNs(img.getTimestamp());
-            byte[] f = Protocol.image(seq++, now, frameId++, tExposure, exposureNs, sensitivity,
-                    width, height, gray);
+            YuvImage yuv = new YuvImage(nv21, ImageFormat.NV21, width, height, null);
+            ByteArrayOutputStream jos = new ByteArrayOutputStream();
+            yuv.compressToJpeg(new Rect(0, 0, width, height), JPEG_QUALITY, jos);
+            byte[] jpeg = jos.toByteArray();
+            byte[] f = Protocol.imageJpeg(seq++, now, frameId++, tExposure, exposureNs, sensitivity,
+                    width, height, jpeg);
             tx.send(Protocol.T_IMAGE, f);
             framesSent.incrementAndGet();
-            updatePreview(gray);
+            updatePreview(jpeg);
         } catch (Exception e) {
             Log.w(TAG, "onImage: " + e);
         } finally {
@@ -256,24 +254,60 @@ public final class CameraCollector {
         }
     }
 
-    /** 2x 下采样为 640x360 灰度并压成 JPEG，供面板显示。 */
-    private void updatePreview(byte[] gray) {
-        try {
-            int pw = width / 2, ph = height / 2;
-            int[] px = new int[pw * ph];
-            for (int y = 0; y < ph; y++) {
-                int srow = (y * 2) * width;
-                int drow = y * pw;
-                for (int x = 0; x < pw; x++) {
-                    int g = gray[srow + x * 2] & 0xFF;
-                    px[drow + x] = 0xFF000000 | (g << 16) | (g << 8) | g;
+    /** YUV_420_888 转 NV21（Y 平面 + VU 交错），兼容行/像素跨度填充。 */
+    private byte[] toNv21(Image img) {
+        Image.Plane[] planes = img.getPlanes();
+        ByteBuffer y = planes[0].getBuffer();
+        ByteBuffer u = planes[1].getBuffer();
+        ByteBuffer v = planes[2].getBuffer();
+        int yRow = planes[0].getRowStride();
+        int yPix = planes[0].getPixelStride();
+        int uvRow = planes[1].getRowStride();
+        int uvPix = planes[1].getPixelStride();
+        int yBase = y.position();
+        int uBase = u.position();
+        int vBase = v.position();
+        byte[] out = new byte[width * height * 3 / 2];
+        int pos = 0;
+        for (int row = 0; row < height; row++) {
+            int off = yBase + row * yRow;
+            if (yPix == 1) {
+                y.position(off);
+                y.get(out, pos, width);
+                pos += width;
+            } else {
+                for (int col = 0; col < width; col++) {
+                    out[pos++] = y.get(off + col * yPix);
                 }
             }
-            Bitmap bmp = Bitmap.createBitmap(px, pw, ph, Bitmap.Config.ARGB_8888);
+        }
+        int cw = width / 2;
+        int ch = height / 2;
+        for (int row = 0; row < ch; row++) {
+            int off = row * uvRow;
+            for (int col = 0; col < cw; col++) {
+                int idx = off + col * uvPix;
+                out[pos++] = v.get(vBase + idx);
+                out[pos++] = u.get(uBase + idx);
+            }
+        }
+        return out;
+    }
+
+    /** 2x 下采样为 640x360 彩色 JPEG，供面板显示。 */
+    private void updatePreview(byte[] jpeg) {
+        try {
+            BitmapFactory.Options opt = new BitmapFactory.Options();
+            opt.inSampleSize = 2;
+            Bitmap bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, opt);
+            if (bmp == null) return;
+            Bitmap small = Bitmap.createScaledBitmap(bmp, width / 2, height / 2, true);
+            if (small != bmp) bmp.recycle();
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            bmp.compress(Bitmap.CompressFormat.JPEG, 60, bos);
+            small.compress(Bitmap.CompressFormat.JPEG, 60, bos);
             previewJpeg = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
             previewStamp = System.nanoTime();
+            small.recycle();
         } catch (Throwable t) {
             Log.w(TAG, "preview encode: " + t);
         }

@@ -10,13 +10,18 @@ import android.util.Log;
 
 import java.util.concurrent.atomic.AtomicLong;
 
-/** 采集加速度计、陀螺仪、磁力计原始量，在加速度计事件上组帧发送，目标 100 Hz。 */
+/** 采集加速度计、陀螺仪、磁力计原始量，在加速度计事件上组帧发送，固定约 100 Hz。 */
 public final class ImuCollector implements SensorEventListener {
     private static final String TAG = "ImuCollector";
+    /** 加速度计/陀螺仪请求周期 10 ms（100 Hz）。部分机型按 FASTEST 会输出 500 Hz，发送侧再按时间戳节流。 */
+    private static final int PERIOD_US = 10_000;
+    /** 组帧发送的最小间隔，纳秒。 */
+    private static final long MIN_SEND_INTERVAL_NS = 9_500_000L;
 
     private final SensorManager sm;
     private final NetTransport tx;
     private final HandlerThread thread;
+    private long lastSendNs = 0;
 
     private final float[] acc = new float[3];
     private final float[] gyr = new float[3];
@@ -48,10 +53,11 @@ public final class ImuCollector implements SensorEventListener {
             Log.e(TAG, "missing accelerometer or gyroscope");
             return;
         }
+        lastSendNs = 0;
         android.os.Handler h = new android.os.Handler(thread.getLooper());
-        sm.registerListener(this, a, SensorManager.SENSOR_DELAY_FASTEST, h);
-        sm.registerListener(this, g, SensorManager.SENSOR_DELAY_FASTEST, h);
-        if (m != null) sm.registerListener(this, m, SensorManager.SENSOR_DELAY_FASTEST, h);
+        sm.registerListener(this, a, PERIOD_US, h);
+        sm.registerListener(this, g, PERIOD_US, h);
+        if (m != null) sm.registerListener(this, m, PERIOD_US, h);
         if (rv != null) sm.registerListener(this, rv, SensorManager.SENSOR_DELAY_GAME, h);
     }
 
@@ -82,8 +88,11 @@ public final class ImuCollector implements SensorEventListener {
                 return;
         }
         if (!hasAcc) return;
-        if (!hasRotVec) updateAttitudeFromAccMag();
+        // 部分机型即使请求 10 ms 周期仍按 500 Hz 回调，按事件时间戳节流到约 100 Hz 再发送
         long t = TimeSource.sensorNs(e.timestamp);
+        if (lastSendNs != 0 && t - lastSendNs < MIN_SEND_INTERVAL_NS) return;
+        lastSendNs = t;
+        if (!hasRotVec) updateAttitudeFromAccMag();
         int src = hasRotVec ? 1 : (hasMag ? 2 : 3);
         byte[] f = Protocol.imu(seq++, t, acc[0], acc[1], acc[2], gyr[0], gyr[1], gyr[2],
                 hasMag, src, lastHeading, lastRoll, lastPitch, mag[0], mag[1], mag[2]);

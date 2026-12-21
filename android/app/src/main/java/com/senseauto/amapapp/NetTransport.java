@@ -31,7 +31,9 @@ public final class NetTransport {
     private DatagramSocket udp;
     private Socket tcp;
     private OutputStream tcpOut;
-    private final ArrayBlockingQueue<byte[]> tcpQueue = new ArrayBlockingQueue<>(8);
+    // 图像只留最新一帧：链路带宽不足时丢弃旧帧，避免 8 帧积压造成约 2 s 的显示延迟
+    private final ArrayBlockingQueue<byte[]> tcpImageQueue = new ArrayBlockingQueue<>(1);
+    private final ArrayBlockingQueue<byte[]> tcpRouteQueue = new ArrayBlockingQueue<>(16);
     private final ArrayBlockingQueue<byte[]> udpQueue = new ArrayBlockingQueue<>(1024);
     private Thread udpRxThread, udpPingThread, udpTxThread, tcpThread;
 
@@ -83,15 +85,25 @@ public final class NetTransport {
 
     public void send(byte type, byte[] frame) {
         if (!running) return;
-        if (type == Protocol.T_IMAGE || type == Protocol.T_ROUTE) {
-            if (!tcpQueue.offer(frame)) {
-                byte[] dropped = tcpQueue.poll();
-                if (dropped != null) tcpDropped.incrementAndGet();
-                tcpQueue.offer(frame);
-            }
+        if (type == Protocol.T_IMAGE) {
+            enqueueTcp(tcpImageQueue, frame, true);
+        } else if (type == Protocol.T_ROUTE || type == Protocol.T_ROUTE_STEPS) {
+            // 路径与分段元信息是一次性的，走独立队列，不能被图像挤掉
+            enqueueTcp(tcpRouteQueue, frame, false);
         } else {
             // 高德回调在主线程，网络发送必须走后台线程，否则触发 NetworkOnMainThreadException
             enqueueUdp(frame);
+        }
+    }
+
+    private void enqueueTcp(ArrayBlockingQueue<byte[]> q, byte[] frame, boolean dropOldest) {
+        if (q.offer(frame)) return;
+        if (dropOldest) {
+            if (q.poll() != null) tcpDropped.incrementAndGet();
+            q.offer(frame);
+        } else {
+            tcpDropped.incrementAndGet();
+            lastError = "tcp queue full, route dropped";
         }
     }
 
@@ -171,14 +183,17 @@ public final class NetTransport {
                     closeTcp();
                     Socket s = new Socket();
                     s.setTcpNoDelay(true);
-                    s.setSendBufferSize(1 << 20);
+                    // 256 KB 约等于 1/4 帧图像，限制内核发送队列中滞留的数据量
+                    s.setSendBufferSize(256 * 1024);
+                    s.setReceiveBufferSize(256 * 1024);
                     s.connect(new InetSocketAddress(host, tcpPort), 1000);
                     tcp = s;
                     tcpOut = s.getOutputStream();
                     tcpConnected = true;
                     if (listener != null) listener.onTransportError("");
                 }
-                byte[] frame = tcpQueue.poll(200, TimeUnit.MILLISECONDS);
+                byte[] frame = tcpRouteQueue.poll();
+                if (frame == null) frame = tcpImageQueue.poll(200, TimeUnit.MILLISECONDS);
                 if (frame != null) {
                     byte[] len = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
                             .putInt(frame.length).array();

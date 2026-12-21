@@ -66,6 +66,21 @@ public final class AmapCollector implements AMapLocationListener {
     };
     public static final String[] MODE_NAMES = {"无", "GPS", "模拟", "巡航"};
 
+    /** 路径分段元信息：对应路线点数组的下标区间、长度、耗时、红绿灯数与主路名。 */
+    public static final class Step {
+        public final int start, end, length, time, lights;
+        public final String road;
+
+        Step(int start, int end, int length, int time, int lights, String road) {
+            this.start = start;
+            this.end = end;
+            this.length = length;
+            this.time = time;
+            this.lights = lights;
+            this.road = road == null ? "" : road;
+        }
+    }
+
     public static final class Plan {
         public final int routeId;
         public final long pathId;
@@ -76,9 +91,10 @@ public final class AmapCollector implements AMapLocationListener {
         public final String label;
         public final double[] lat;
         public final double[] lon;
+        public final Step[] steps;
 
         Plan(int routeId, long pathId, int length, int time, int toll, int lights,
-             String label, double[] lat, double[] lon) {
+             String label, double[] lat, double[] lon, Step[] steps) {
             this.routeId = routeId;
             this.pathId = pathId;
             this.length = length;
@@ -88,6 +104,7 @@ public final class AmapCollector implements AMapLocationListener {
             this.label = label == null ? "" : label;
             this.lat = lat;
             this.lon = lon;
+            this.steps = steps == null ? new Step[0] : steps;
         }
     }
 
@@ -146,6 +163,9 @@ public final class AmapCollector implements AMapLocationListener {
     public volatile int routeTime = 0;
     public volatile double[] routeLat = new double[0];
     public volatile double[] routeLon = new double[0];
+    private volatile Step[] routeSteps = new Step[0];
+    private long lastRouteSentMs = 0;
+    private static final long ROUTE_RESEND_MS = 2000;
 
     public volatile String curRoad = "";
     public volatile String nextRoad = "";
@@ -229,6 +249,28 @@ public final class AmapCollector implements AMapLocationListener {
             state = "初始化失败: " + t;
             Log.e(TAG, "start", t);
         }
+        scheduleRouteResend();
+    }
+
+    /** ROUTE/ROUTE_STEPS/NAVI_STATE/NAVI_AUX 周期重发（0.5 Hz），状态变化时另有立即发送；revision 只在路径变化时递增。 */
+    private void scheduleRouteResend() {
+        main.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!started) return;
+                try {
+                    long nowMs = System.currentTimeMillis();
+                    if (tx != null && routeLat != null && routeLat.length > 0
+                            && nowMs - lastRouteSentMs >= 1500) {
+                        sendRouteFrames(TimeSource.nowNs());
+                    }
+                    publishState(false);
+                    sendAux();
+                } catch (Throwable t) {
+                    Log.w(TAG, "resend route", t);
+                }
+                main.postDelayed(this, ROUTE_RESEND_MS);
+            }
+        }, ROUTE_RESEND_MS);
     }
 
     public void stop() {
@@ -486,7 +528,38 @@ public final class AmapCollector implements AMapLocationListener {
             if (m != null) label = m;
         } catch (Throwable ignore) {}
         return new Plan(routeId, path.getPathid(), path.getAllLength(), path.getAllTime(),
-                path.getTollCost(), path.getTrafficLightCount(), label, lat, lon);
+                path.getTollCost(), path.getTrafficLightCount(), label, lat, lon, toSteps(path));
+    }
+
+    private static Step[] toSteps(AMapNaviPath path) {
+        try {
+            List<com.amap.api.navi.model.AMapNaviStep> raw = path.getSteps();
+            if (raw == null || raw.isEmpty()) return new Step[0];
+            int n = Math.min(raw.size(), 256);
+            List<Step> out = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) {
+                com.amap.api.navi.model.AMapNaviStep s = raw.get(i);
+                if (s == null) continue;
+                int lights = 0;
+                try { lights = s.getTrafficLightCount(); } catch (Throwable ignore) {}
+                String road = "";
+                try {
+                    List<com.amap.api.navi.model.AMapNaviLink> links = s.getLinks();
+                    if (links != null) {
+                        for (com.amap.api.navi.model.AMapNaviLink l : links) {
+                            if (l == null) continue;
+                            String rn = l.getRoadName();
+                            if (rn != null && !rn.trim().isEmpty()) { road = rn.trim(); break; }
+                        }
+                    }
+                } catch (Throwable ignore) {}
+                out.add(new Step(s.getStartIndex(), s.getEndIndex(), s.getLength(),
+                        s.getTime(), lights, road));
+            }
+            return out.toArray(new Step[0]);
+        } catch (Throwable t) {
+            return new Step[0];
+        }
     }
 
     private void applyPlanRoute(Plan p) {
@@ -496,16 +569,39 @@ public final class AmapCollector implements AMapLocationListener {
         routePoints = p.lat.length;
         routeLength = p.length;
         routeTime = p.time;
+        routeSteps = p.steps == null ? new Step[0] : p.steps;
+        revision++;
         try {
-            NetTransport t = tx;
-            if (t != null) {
-                byte[] f = Protocol.route(routeSeq++, TimeSource.nowNs(), p.pathId, ++revision,
-                        p.lat, p.lon, 0, p.lat.length);
-                t.send(Protocol.T_ROUTE, f);
-            }
+            sendRouteFrames(TimeSource.nowNs());
         } catch (Throwable t) {
             Log.e(TAG, "send route", t);
         }
+    }
+
+    private void sendRouteFrames(long nowNs) {
+        NetTransport t = tx;
+        if (t == null) return;
+        double[] lat = routeLat;
+        double[] lon = routeLon;
+        if (lat == null || lon == null || lat.length == 0 || lon.length != lat.length) return;
+        byte[] f = Protocol.route(routeSeq++, nowNs, selectedPathId, revision,
+                lat, lon, 0, lat.length);
+        t.send(Protocol.T_ROUTE, f);
+        Step[] steps = routeSteps;
+        if (steps != null && steps.length > 0) {
+            int n = Math.min(steps.length, 256);
+            int[] start = new int[n], end = new int[n], len = new int[n],
+                    time = new int[n], lights = new int[n];
+            String[] roads = new String[n];
+            for (int i = 0; i < n; i++) {
+                Step s = steps[i];
+                start[i] = s.start; end[i] = s.end; len[i] = s.length;
+                time[i] = s.time; lights[i] = s.lights; roads[i] = s.road;
+            }
+            t.send(Protocol.T_ROUTE_STEPS, Protocol.routeSteps(
+                    routeSeq++, nowNs, selectedPathId, revision, start, end, len, time, lights, roads));
+        }
+        lastRouteSentMs = System.currentTimeMillis();
     }
 
     private void onRoute() {
@@ -608,6 +704,10 @@ public final class AmapCollector implements AMapLocationListener {
     }
 
     private void publishState() {
+        publishState(true);
+    }
+
+    private void publishState(boolean notify) {
         try {
             NetTransport t = tx;
             if (t != null) {
@@ -619,7 +719,7 @@ public final class AmapCollector implements AMapLocationListener {
         } catch (Throwable t) {
             Log.w(TAG, "send navi state", t);
         }
-        notifyListeners();
+        if (notify) notifyListeners();
     }
 
     private void sendAux() {

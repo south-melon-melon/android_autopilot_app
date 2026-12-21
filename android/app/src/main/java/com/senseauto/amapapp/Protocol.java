@@ -19,6 +19,7 @@ public final class Protocol {
     public static final byte T_STATUS = 0x06;
     public static final byte T_NAVI_STATE = 0x07;
     public static final byte T_NAVI_AUX = 0x08;
+    public static final byte T_ROUTE_STEPS = 0x09;
     public static final byte T_PING = 0x10;
     public static final byte T_PONG = 0x11;
 
@@ -97,15 +98,64 @@ public final class Protocol {
         return frame(T_ROUTE, seq, tMonoNs, p.array());
     }
 
+    /**
+     * 路径分段元信息帧（0x09）：与 ROUTE 同 path_id/revision。
+     * path_id i64, revision u32, step_count u32,
+     * 每段：start_idx u32, end_idx u32, length_m u32, time_s u32, lights u16,
+     *       road_len u16, road UTF-8。
+     */
+    public static byte[] routeSteps(int seq, long tMonoNs, long pathId, int revision,
+                                    int[] start, int[] end, int[] len, int[] time,
+                                    int[] lights, String[] road) {
+        int n = Math.min(start.length, 256);
+        byte[][] roads = new byte[n][];
+        int total = 16;
+        for (int i = 0; i < n; i++) {
+            byte[] r = safe(i < road.length ? road[i] : "");
+            if (r.length > 1024) {
+                byte[] cut = new byte[1024];
+                System.arraycopy(r, 0, cut, 0, cut.length);
+                r = cut;
+            }
+            roads[i] = r;
+            total += 20 + r.length;
+        }
+        ByteBuffer p = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN);
+        p.putLong(pathId).putInt(revision).putInt(n);
+        for (int i = 0; i < n; i++) {
+            p.putInt(start[i]).putInt(end[i]).putInt(len[i]).putInt(time[i])
+                    .putShort((short) (i < lights.length ? lights[i] : 0))
+                    .putShort((short) roads[i].length).put(roads[i]);
+        }
+        return frame(T_ROUTE_STEPS, seq, tMonoNs, p.array());
+    }
+
+    /**
+     * 图像帧（0x05）：载荷头 33 字节后为图像数据。fmt=1 为灰度 Y 平面原始字节，
+     * fmt=2 为彩色 JPEG 字节；头部仍带 width/height/fmt，便于接收端按格式解码。
+     */
     public static byte[] image(int seq, long tMonoNs, int frameId, long tExposureNs,
                                long exposureNs, int sensitivity, int width, int height,
                                byte[] gray) {
-        ByteBuffer p = ByteBuffer.allocate(4 + 8 + 8 + 4 + 2 + 2 + 1 + 2 + 2 + gray.length)
-                .order(ByteOrder.LITTLE_ENDIAN);
+        return imageWithFormat(seq, tMonoNs, frameId, tExposureNs, exposureNs,
+                sensitivity, width, height, 1, gray);
+    }
+
+    public static byte[] imageJpeg(int seq, long tMonoNs, int frameId, long tExposureNs,
+                                   long exposureNs, int sensitivity, int width, int height,
+                                   byte[] jpeg) {
+        return imageWithFormat(seq, tMonoNs, frameId, tExposureNs, exposureNs,
+                sensitivity, width, height, 2, jpeg);
+    }
+
+    private static byte[] imageWithFormat(int seq, long tMonoNs, int frameId, long tExposureNs,
+                                          long exposureNs, int sensitivity, int width, int height,
+                                          int fmt, byte[] body) {
+        ByteBuffer p = ByteBuffer.allocate(33 + body.length).order(ByteOrder.LITTLE_ENDIAN);
         p.putInt(frameId).putLong(tExposureNs).putLong(exposureNs).putInt(sensitivity);
-        p.putShort((short) width).putShort((short) height).put((byte) 1);
+        p.putShort((short) width).putShort((short) height).put((byte) fmt);
         p.putShort((short) 0).putShort((short) 1);
-        p.put(gray);
+        p.put(body);
         return frame(T_IMAGE, seq, tMonoNs, p.array());
     }
 

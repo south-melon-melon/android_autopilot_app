@@ -17,11 +17,12 @@ MAGIC = 0xA55A
 VERSION = 1
 T_IMU, T_GNSS, T_NAVI, T_ROUTE, T_IMAGE, T_STATUS = 1, 2, 3, 4, 5, 6
 T_NAVI_STATE, T_NAVI_AUX = 7, 8
+T_ROUTE_STEPS = 9
 T_PING, T_PONG = 0x10, 0x11
 NAMES = {
     T_IMU: 'imu', T_GNSS: 'gnss', T_NAVI: 'navi', T_ROUTE: 'route',
     T_IMAGE: 'image', T_STATUS: 'status', T_NAVI_STATE: 'navi_state',
-    T_NAVI_AUX: 'navi_aux', T_PING: 'ping', T_PONG: 'pong',
+    T_NAVI_AUX: 'navi_aux', T_ROUTE_STEPS: 'route_steps', T_PING: 'ping', T_PONG: 'pong',
 }
 NAVI_STATES = ['idle', 'calculating', 'route_ready', 'navigating', 'paused', 'arrived', 'error']
 NAVI_MODES = ['none', 'gps', 'emulator', 'cruise']
@@ -65,6 +66,9 @@ class Recorder:
         self.last_navi = None
         self.last_navi_state = None
         self.last_navi_aux = None
+        self.last_status = None
+        self.last_route_steps = None
+        self.pings = 0
 
     def _file(self, name):
         if name not in self.files:
@@ -79,17 +83,21 @@ class Recorder:
         ftype, seq, t_ns, payload = parsed
         name = NAMES.get(ftype, 'unknown_%d' % ftype)
         recv_ns = time.time_ns()
+        line = json.dumps({
+            'type': ftype, 'name': name, 'seq': seq, 't_mono_ns': t_ns,
+            'recv_ns': recv_ns, 'file': name + '.bin', 'len': len(data),
+        }, ensure_ascii=False)
         with self.lock:
             f = self._file(name)
             off = f.tell()
             f.write(data)
             self.counts[ftype] = self.counts.get(ftype, 0) + 1
             self.bytes_in[ftype] = self.bytes_in.get(ftype, 0) + len(data)
-            self.index.write(json.dumps({
-                'type': ftype, 'name': name, 'seq': seq, 't_mono_ns': t_ns,
-                'recv_ns': recv_ns, 'file': name + '.bin', 'offset': off, 'len': len(data),
-            }, ensure_ascii=False) + '\n')
-            self.index.flush()
+            line = line[:-1] + ', "offset": %d}\n' % off
+            self.index.write(line)
+            # 图像帧 5 Hz，逐条 flush 索引会拖慢落盘；其余帧立即可见
+            if ftype != T_IMAGE:
+                self.index.flush()
         self._side_effects(ftype, payload)
         return ftype, seq, t_ns, payload
 
@@ -98,11 +106,16 @@ class Recorder:
             try:
                 if len(payload) >= 33:
                     w, h = struct.unpack_from('<HH', payload, 24)
-                    gray = payload[33:]
-                    if w * h == len(gray):
+                    fmt = payload[28]
+                    body = payload[33:]
+                    if fmt == 2 and body[:2] == b'\xff\xd8':
+                        with open(os.path.join(self.out_dir, 'image_first.jpg'), 'wb') as fp:
+                            fp.write(body)
+                        self.first_image = True
+                    elif fmt == 1 and w * h == len(body):
                         with open(os.path.join(self.out_dir, 'image_first.pgm'), 'wb') as fp:
                             fp.write(('P5\n%d %d\n255\n' % (w, h)).encode())
-                            fp.write(gray)
+                            fp.write(body)
                         self.first_image = True
             except Exception:
                 pass
@@ -125,18 +138,50 @@ class Recorder:
                 self.last_navi_aux = decode_navi_aux(payload)
             except Exception:
                 pass
+        elif ftype == T_STATUS:
+            try:
+                self.last_status = payload.decode('utf-8', 'ignore')
+            except Exception:
+                pass
+        elif ftype == T_ROUTE_STEPS and len(payload) >= 16:
+            try:
+                path_id, rev, n = struct.unpack_from('<qII', payload, 0)
+                off = 16
+                steps = []
+                for _ in range(n):
+                    if off + 20 > len(payload):
+                        break
+                    s, e, ln, tm, lights, rl = struct.unpack_from('<IIIIHH', payload, off)
+                    off += 20
+                    road = payload[off:off + rl].decode('utf-8', 'ignore')
+                    off += rl
+                    steps.append({'start': s, 'end': e, 'length': ln, 'time': tm,
+                                  'lights': lights, 'road': road})
+                self.last_route_steps = {'path_id': path_id, 'revision': rev, 'steps': steps}
+            except Exception:
+                pass
 
     def summary(self):
         dt = max(1e-3, time.time() - self.t0)
         parts = []
-        for t in (T_IMU, T_GNSS, T_NAVI, T_NAVI_STATE, T_NAVI_AUX, T_ROUTE, T_IMAGE, T_STATUS):
+        for t in (T_IMU, T_GNSS, T_NAVI, T_NAVI_STATE, T_NAVI_AUX, T_ROUTE,
+                  T_ROUTE_STEPS, T_IMAGE, T_STATUS):
             n = self.counts.get(t, 0)
             if n:
                 parts.append('%s=%d(%.1f/s %.1fKB/s)' % (
                     NAMES[t], n, n / dt, self.bytes_in[t] / dt / 1024))
+        if self.pings:
+            parts.append('ping=%d' % self.pings)
         if self.bad:
             parts.append('bad=%d' % self.bad)
         return ' '.join(parts) if parts else 'idle'
+
+    def flush_index(self):
+        with self.lock:
+            try:
+                self.index.flush()
+            except Exception:
+                pass
 
     def close(self):
         for f in self.files.values():
@@ -213,6 +258,7 @@ def udp_thread(rec, port, stop):
             break
         parsed, _ = parse_frame(data)
         if parsed and parsed[0] == T_PING:
+            rec.pings += 1
             t1 = parsed[2]
             t2 = time.time_ns()
             t3 = time.time_ns()
@@ -292,10 +338,15 @@ def main():
     threading.Thread(target=udp_thread, args=(rec, args.udp_port, stop), daemon=True).start()
     threading.Thread(target=tcp_thread, args=(rec, args.tcp_port, stop), daemon=True).start()
     print('recording to %s' % os.path.abspath(args.out), flush=True)
+    last_stat_printed = None
     try:
         while True:
             time.sleep(args.print_interval)
+            if rec.last_status and rec.last_status != last_stat_printed:
+                last_stat_printed = rec.last_status
+                print('[status] ' + rec.last_status, flush=True)
             print('[stat] ' + rec.summary(), flush=True)
+            rec.flush_index()
             if rec.last_gnss:
                 lat, lon, spd, hdg, alt = rec.last_gnss
                 print('[gnss] lat=%.6f lon=%.6f v=%.2f hdg=%.1f alt=%.1f' % (lat, lon, spd, hdg, alt), flush=True)
@@ -309,6 +360,11 @@ def main():
                 print('[navi_state] %s mode=%s plans=%d len=%dm time=%ds' % (
                     st_name, st['navi_type'], st['plan_count'], st['route_length_m'],
                     st['route_time_s']), flush=True)
+            if rec.last_route_steps:
+                rs = rec.last_route_steps
+                roads = [s['road'] for s in rs['steps'] if s['road']][:3]
+                print('[route_steps] path=%d rev=%d steps=%d roads=%s' % (
+                    rs['path_id'], rs['revision'], len(rs['steps']), ','.join(roads)), flush=True)
     except KeyboardInterrupt:
         pass
     finally:

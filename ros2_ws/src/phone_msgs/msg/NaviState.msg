@@ -1,0 +1,11 @@
+std_msgs/Header header
+uint8 state
+uint8 navi_type
+uint8 plan_count
+int16 error_code
+int64 selected_path_id
+int32 route_length_m
+int32 route_time_s
+uint8 selected_index
+string state_name
+string mode_name

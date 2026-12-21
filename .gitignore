@@ -3,6 +3,9 @@
 !.env.example
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
 .idea/
 .vscode/
 *.iml
@@ -22,3 +25,9 @@ android/app/debug/
 recordings/
 *.apk
 *.aab
+
+# ROS 2 colcon 工作空间产物（保留 ros2_ws/src 源码）
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+ros2_ws/.colcon/

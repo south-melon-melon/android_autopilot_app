@@ -146,16 +146,24 @@ def decode_image(payload):
     if not payload or len(payload) < 33:
         return None
     fid, texp, exposure, iso, w, h, fmt, ci, cc = struct.unpack_from('<IqqiHHBHH', payload, 0)
-    gray = payload[33:]
-    if w * h != len(gray):
+    body = payload[33:]
+    if fmt == 1:
+        if w * h != len(body):
+            return None
+    elif fmt == 2:
+        if body[:2] != b'\xff\xd8':
+            return None
+    else:
         return None
-    return fid, texp, exposure, iso, w, h, gray
+    return fid, texp, exposure, iso, w, h, body, fmt
 
 
-def make_jpeg_data_url(gray, w, h):
+def make_jpeg_data_url(body, w, h, fmt=1):
     try:
+        if fmt == 2:
+            return 'data:image/jpeg;base64,' + base64.b64encode(body).decode('ascii')
         from PIL import Image
-        im = Image.frombytes('L', (w, h), gray).resize((640, 360), Image.BILINEAR)
+        im = Image.frombytes('L', (w, h), body).resize((640, 360), Image.BILINEAR)
         buf = io.BytesIO()
         im.save(buf, format='JPEG', quality=60)
         return 'data:image/jpeg;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
@@ -245,7 +253,7 @@ class Playback:
             if img_i != self.image_cache_idx:
                 dec = decode_image(rec.read_frame(rec.records[T_IMAGE][img_i]))
                 if dec:
-                    self.image_cache_url = make_jpeg_data_url(dec[6], dec[4], dec[5])
+                    self.image_cache_url = make_jpeg_data_url(dec[6], dec[4], dec[5], dec[7])
                     self.image_cache_idx = img_i
             image_url = self.image_cache_url
 
@@ -299,7 +307,7 @@ class Playback:
             'imu': None,
             'gnss': None,
             'navi': None,
-            'cam': {'state': '回放', 'info': '1280x720 灰度', 'in': rec.counts[T_IMAGE],
+            'cam': {'state': '回放', 'info': '1280x720 彩色 JPEG', 'in': rec.counts[T_IMAGE],
                     'sent': rec.counts[T_IMAGE], 'skipped': 0, 'image': image_url},
             'amap': amap,
             'plots': {

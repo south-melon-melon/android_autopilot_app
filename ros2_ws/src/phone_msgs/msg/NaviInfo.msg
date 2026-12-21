@@ -1,0 +1,11 @@
+std_msgs/Header header
+uint16 cur_step
+uint16 cur_link
+uint16 icon
+uint32 step_dist
+uint32 step_time
+uint32 link_dist
+uint32 path_dist
+uint32 path_time
+string cur_road
+string next_road

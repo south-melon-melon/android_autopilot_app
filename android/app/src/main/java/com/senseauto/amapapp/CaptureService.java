@@ -45,6 +45,9 @@ public final class CaptureService extends Service {
     private volatile long runStartNs = TimeSource.nowNs();
     private volatile boolean histRun = false;
     private Thread histThread;
+    private volatile boolean statusRun = false;
+    private Thread statusThread;
+    private int statusSeq = 0;
 
     @Override
     public void onCreate() {
@@ -112,7 +115,36 @@ public final class CaptureService extends Service {
         histRun = true;
         histThread = new Thread(this::historyLoop, "hist");
         histThread.start();
+        statusRun = true;
+        statusThread = new Thread(this::statusLoop, "status");
+        statusThread.start();
         Log.i(TAG, "capture started host=" + host + " udp=" + udpPort + " tcp=" + tcpPort);
+    }
+
+    /** 每秒发送一帧 STATUS 文本，供车端确认手机端采集与链路状态。 */
+    private void statusLoop() {
+        while (statusRun) {
+            try {
+                NetTransport t = tx;
+                if (t != null) {
+                    String text = "android t=" + ((TimeSource.nowNs() - runStartNs) / 1e9)
+                            + " cam=" + (camera != null ? camera.state : "-")
+                            + " imu=" + (imu != null ? imu.count.get() : 0)
+                            + " gnss=" + (gnss != null ? gnss.count.get() : 0)
+                            + " navi=" + (amap != null ? amap.naviCount.get() : 0)
+                            + " image=" + (camera != null ? camera.framesSent.get() : 0)
+                            + " route=" + (amap != null ? amap.routePoints : 0)
+                            + " navi_state=" + (amap != null ? amap.naviState : -1)
+                            + " tcp=" + t.tcpConnected;
+                    t.send(Protocol.T_STATUS, Protocol.status(statusSeq++, TimeSource.nowNs(), text));
+                }
+                Thread.sleep(1000);
+            } catch (InterruptedException e) {
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "status loop", t);
+            }
+        }
     }
 
     /** 每 200ms 采样一次面板曲线数据，保留最近 20s。 */
@@ -338,6 +370,8 @@ public final class CaptureService extends Service {
     public void onDestroy() {
         histRun = false;
         if (histThread != null) histThread.interrupt();
+        statusRun = false;
+        if (statusThread != null) statusThread.interrupt();
         try { if (imu != null) imu.stop(); } catch (Throwable ignore) {}
         try { if (gnss != null) gnss.stop(); } catch (Throwable ignore) {}
         try { if (camera != null) camera.stop(); } catch (Throwable ignore) {}
