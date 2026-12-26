@@ -20,7 +20,6 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -35,7 +34,6 @@ import com.amap.apis.utils.core.api.NetworkErrorInfo;
 import com.amap.apis.utils.core.api.NetworkFailureDiagnostics;
 import com.amap.api.maps.AMap;
 import com.amap.api.maps.CameraUpdateFactory;
-import com.amap.api.maps.CoordinateConverter;
 import com.amap.api.maps.model.LatLng;
 import com.amap.api.maps.model.LatLngBounds;
 import com.amap.api.maps.model.Marker;
@@ -82,15 +80,14 @@ public class NaviActivity extends Activity {
     private Marker destMarker;
     private AmapCollector core;
 
-    private LinearLayout sheet, sheetBody, resultsBox, manualBox, plansBox, histRow, actRow;
+    private LinearLayout sheet, sheetBody, resultsBox, plansBox, histRow, actRow;
     private ScrollView resultsScroll;
-    private LinearLayout manualRow, strategyRow;
+    private LinearLayout strategyRow;
     private HorizontalScrollView histWrap;
     private TextView stateLine, destView, emptyHint;
-    private EditText edSearch, edLat, edLon;
-    private CheckBox cbWgs;
+    private EditText edSearch;
     private Spinner spStrategy;
-    private Button btnCalc, btnStart, btnEmu, btnCruise, btnToggle, btnManual;
+    private Button btnCalc, btnStart, btnEmu, btnCruise, btnToggle;
     private Button btnPauseTop, btnStopTop, btnVoice, btnRecalc;
 
     private String destName = "";
@@ -464,37 +461,9 @@ public class NaviActivity extends Activity {
         emptyHint.setVisibility(View.GONE);
         sheetBody.addView(emptyHint, fullLp(0, 6));
 
-        btnManual = makeChip("手动输入坐标", v -> {
-            boolean show = manualBox.getVisibility() != View.VISIBLE;
-            manualBox.setVisibility(show ? View.VISIBLE : View.GONE);
-            btnManual.setText(show ? "收起坐标输入" : "手动输入坐标");
-            applySheetInsets();
-        });
-        btnManual.setTextSize(12);
-        manualRow = new LinearLayout(this);
-        manualRow.setOrientation(LinearLayout.HORIZONTAL);
-        manualRow.addView(btnManual);
         TextView mapHint = makeText("点击地图也可选目的地", 12, 0xFF6B7280);
         mapHint.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
-        manualRow.addView(mapHint, new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        sheetBody.addView(manualRow, fullLp(0, 4));
-
-        manualBox = new LinearLayout(this);
-        manualBox.setOrientation(LinearLayout.VERTICAL);
-        manualBox.setVisibility(View.GONE);
-        LinearLayout destRow = new LinearLayout(this);
-        destRow.setOrientation(LinearLayout.HORIZONTAL);
-        edLat = makeCoordEdit("纬度");
-        edLon = makeCoordEdit("经度");
-        destRow.addView(edLat, weightLp(1f, 8));
-        destRow.addView(edLon, weightLp(1f, 0));
-        manualBox.addView(destRow, fullLp(4, 4));
-        cbWgs = new CheckBox(this);
-        cbWgs.setText("输入为 WGS-84");
-        cbWgs.setTextSize(13);
-        manualBox.addView(cbWgs);
-        sheetBody.addView(manualBox, fullLp(0, 4));
+        sheetBody.addView(mapHint, fullLp(0, 4));
 
         strategyRow = new LinearLayout(this);
         strategyRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -552,31 +521,9 @@ public class NaviActivity extends Activity {
         return root;
     }
 
-    private EditText makeCoordEdit(String hint) {
-        EditText e = new EditText(this);
-        e.setHint(hint);
-        e.setHintTextColor(0xFF9CA3AF);
-        e.setTextSize(15);
-        e.setSingleLine(true);
-        e.setPadding(dp(10), dp(8), dp(10), dp(8));
-        e.setMinHeight(dp(46));
-        e.setBackground(roundBg(0xFFF9FAFB, 0xFFE5E7EB, 10));
-        e.setInputType(android.text.InputType.TYPE_CLASS_NUMBER
-                | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
-                | android.text.InputType.TYPE_NUMBER_FLAG_SIGNED);
-        return e;
-    }
-
     // ---------------------------------------------------------------- 目的地
 
     private void prefillDestination() {
-        double lat = core.destLat, lon = core.destLon;
-        if (lat == 0 && lon == 0) {
-            lat = 30.443662;
-            lon = 114.082832;
-        }
-        edLat.setText(String.format(java.util.Locale.US, "%.6f", lat));
-        edLon.setText(String.format(java.util.Locale.US, "%.6f", lon));
         if (core.destLat != 0 || core.destLon != 0) {
             destLat = core.destLat;
             destLon = core.destLon;
@@ -587,7 +534,7 @@ public class NaviActivity extends Activity {
 
     private void updateDestView() {
         if (destLat == 0 && destLon == 0) {
-            destView.setText("未选择目的地：可搜索、点地图或手动输入坐标");
+            destView.setText("未选择目的地：可搜索或点击地图选点");
             return;
         }
         String coord = String.format(java.util.Locale.US, "%.6f, %.6f", destLat, destLon);
@@ -599,9 +546,6 @@ public class NaviActivity extends Activity {
         destName = name == null ? "" : name;
         destLat = lat;
         destLon = lon;
-        edLat.setText(String.format(java.util.Locale.US, "%.6f", lat));
-        edLon.setText(String.format(java.util.Locale.US, "%.6f", lon));
-        cbWgs.setChecked(false);
         updateDestView();
         setDestMarker(lat, lon);
         hideKeyboard();
@@ -790,39 +734,11 @@ public class NaviActivity extends Activity {
     }
 
     private void doCalc() {
-        double lat, lon;
-        if (destLat != 0 || destLon != 0) {
-            lat = destLat;
-            lon = destLon;
-        } else {
-            try {
-                lat = Double.parseDouble(edLat.getText().toString().trim());
-                lon = Double.parseDouble(edLon.getText().toString().trim());
-            } catch (Throwable t) {
-                Toast.makeText(this, "目的地坐标格式错误", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            if (!isFinite(lat) || !isFinite(lon)) {
-                Toast.makeText(this, "目的地坐标格式错误", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            if (cbWgs.isChecked()) {
-                try {
-                    LatLng g = new CoordinateConverter(this)
-                            .from(CoordinateConverter.CoordType.GPS)
-                            .coord(new LatLng(lat, lon))
-                            .convert();
-                    if (g != null) {
-                        lat = g.latitude;
-                        lon = g.longitude;
-                        cbWgs.setChecked(false);
-                    }
-                } catch (Throwable ignore) {}
-            }
-            destLat = lat;
-            destLon = lon;
-            destName = "手动坐标";
-            updateDestView();
+        double lat = destLat, lon = destLon;
+        if ((lat == 0 && lon == 0) || Double.isNaN(lat) || Double.isInfinite(lat)
+                || Double.isNaN(lon) || Double.isInfinite(lon)) {
+            Toast.makeText(this, "请先搜索或点击地图选择目的地", Toast.LENGTH_SHORT).show();
+            return;
         }
         hideKeyboard();
         overviewPending = true;
@@ -830,10 +746,6 @@ public class NaviActivity extends Activity {
         saveHistory(destName, lat, lon);
         core.startRouteWithCurrent(lat, lon, currentStrategy());
         refreshUi();
-    }
-
-    private static boolean isFinite(double v) {
-        return !Double.isNaN(v) && !Double.isInfinite(v);
     }
 
     private void hideKeyboard() {
@@ -922,10 +834,8 @@ public class NaviActivity extends Activity {
                 && !TextUtils.isEmpty(emptyHint.getText()) ? View.VISIBLE : View.GONE);
         // 搜索态只保留搜索框、已选目的地和结果列表
         int planVis = searching ? View.GONE : View.VISIBLE;
-        manualRow.setVisibility(planVis);
         strategyRow.setVisibility(planVis);
         histWrap.setVisibility(planVis);
-        if (searching) manualBox.setVisibility(View.GONE);
         plansBox.setVisibility(planVis);
         actRow.setVisibility(planVis);
         applySheetInsets();

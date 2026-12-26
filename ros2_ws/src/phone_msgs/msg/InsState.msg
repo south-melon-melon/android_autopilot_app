@@ -1,0 +1,11 @@
+std_msgs/Header header
+string coord_sys
+int64 utc_ms
+float64 latitude
+float64 longitude
+float32 v_north_mps
+float32 v_east_mps
+float32 heading_deg
+float32 accuracy_est_m
+float32 age_s
+uint8 status

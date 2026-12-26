@@ -15,8 +15,6 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
-import com.amap.api.navi.enums.PathPlanningStrategy;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -59,6 +57,7 @@ public class MainActivity extends Activity {
         final String launchHost = getIntent().getStringExtra("host");
         final int launchUdp = getIntent().getIntExtra("udp", 9100);
         final int launchTcp = getIntent().getIntExtra("tcp", 9101);
+        final int launchMode = getIntent().getIntExtra("mode", NetTransport.MODE_WIFI);
         final boolean autostart = getIntent().getBooleanExtra("autostart", false);
 
         webView = new WebView(this);
@@ -68,7 +67,8 @@ public class MainActivity extends Activity {
                 if (launchHost != null && !launchHost.isEmpty()) {
                     // 把 adb 启动参数回填到页面输入框，避免界面显示的地址与实际链路不一致
                     String js = "window.setLaunchConfig && window.setLaunchConfig("
-                            + JSONObject.quote(launchHost) + "," + launchUdp + "," + launchTcp + ");";
+                            + JSONObject.quote(launchHost) + "," + launchUdp + "," + launchTcp
+                            + "," + (launchMode == NetTransport.MODE_ADB ? "\"adb\"" : "\"wifi\"") + ");";
                     view.evaluateJavascript(js, null);
                 }
             }
@@ -89,21 +89,25 @@ public class MainActivity extends Activity {
         // 也允许 adb 触发采集，跳过 UI 点击：
         // adb shell am start -n com.autopilot.sdk/com.senseauto.amapapp.MainActivity \
         //     --es host 127.0.0.1 --ei udp 9100 --ei tcp 9101 --ez autostart true
+        // 走 USB 时加 --ei mode 1（ADB 单 TCP 通道），host 填 127.0.0.1
         if (autostart) {
+            int mode = launchMode == NetTransport.MODE_ADB ? NetTransport.MODE_ADB : NetTransport.MODE_WIFI;
             startCaptureService(launchHost == null || launchHost.isEmpty() ? "127.0.0.1" : launchHost,
-                    launchUdp, launchTcp);
+                    launchUdp, launchTcp, mode);
         }
 
         requestPerms();
         ui.postDelayed(ticker, 500);
     }
 
-    private void startCaptureService(String host, int udp, int tcp) {
+    private void startCaptureService(String host, int udp, int tcp, int mode) {
         Intent i = new Intent(this, CaptureService.class)
-                .putExtra("host", host).putExtra("udpPort", udp).putExtra("tcpPort", tcp);
+                .putExtra("host", host).putExtra("udpPort", udp).putExtra("tcpPort", tcp)
+                .putExtra("mode", mode);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i);
         else startService(i);
-        Log.i(TAG, "startCaptureService " + host + " " + udp + "/" + tcp);
+        Log.i(TAG, "startCaptureService " + host + " " + udp + "/" + tcp
+                + " mode=" + (mode == NetTransport.MODE_ADB ? "adb" : "wifi"));
     }
 
     private void pushSnapshot() {
@@ -245,9 +249,11 @@ public class MainActivity extends Activity {
     /** 供 panel.html 调用的原生桥。 */
     private final class Bridge {
         @JavascriptInterface
-        public void startCapture(String host, int udp, int tcp) {
-            Log.i(TAG, "bridge startCapture host=" + host + " udp=" + udp + " tcp=" + tcp);
-            ui.post(() -> startCaptureService(host, udp, tcp));
+        public void startCapture(String host, int udp, int tcp, int mode) {
+            Log.i(TAG, "bridge startCapture host=" + host + " udp=" + udp + " tcp=" + tcp
+                    + " mode=" + mode);
+            ui.post(() -> startCaptureService(host, udp, tcp,
+                    mode == NetTransport.MODE_ADB ? NetTransport.MODE_ADB : NetTransport.MODE_WIFI));
         }
 
         @JavascriptInterface
@@ -256,14 +262,6 @@ public class MainActivity extends Activity {
             ui.post(() -> {
                 stopService(new Intent(MainActivity.this, CaptureService.class));
                 Log.i(TAG, "stopCapture");
-            });
-        }
-
-        @JavascriptInterface
-        public void calculateRoute(double lat, double lon) {
-            ui.post(() -> {
-                AmapCollector core = AmapCollector.get(MainActivity.this);
-                core.startRouteWithCurrent(lat, lon, PathPlanningStrategy.DRIVING_MULTIPLE_ROUTES_DEFAULT);
             });
         }
 

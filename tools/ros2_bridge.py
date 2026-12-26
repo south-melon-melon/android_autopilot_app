@@ -8,6 +8,7 @@
     python tools/ros2_bridge.py --udp-port 9100 --tcp-port 9101
 """
 import argparse
+import collections
 import math
 import os
 import struct
@@ -25,7 +26,7 @@ from nav_msgs.msg import Path
 from geometry_msgs.msg import PoseStamped
 from phone_msgs.msg import (
     NaviInfo, NaviState, NaviAux, RouteStep, RouteMeta,
-    PhoneStatus, StatCount, BridgeStats,
+    PhoneStatus, GcjLocation, InsState, StatCount, BridgeStats, CameraMeta,
 )
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -33,14 +34,17 @@ from receiver import (  # noqa: E402
     parse_frame, make_frame,
     decode_navi, decode_navi_state, decode_navi_aux,
     T_IMU, T_GNSS, T_NAVI, T_ROUTE, T_IMAGE, T_STATUS,
-    T_NAVI_STATE, T_NAVI_AUX, T_ROUTE_STEPS, T_PING, T_PONG,
+    T_NAVI_STATE, T_NAVI_AUX, T_ROUTE_STEPS, T_GCJ_LOC, T_INS, T_PING, T_PONG,
     NAMES, NAVI_STATES, NAVI_MODES,
 )
 
 EARTH_R = 6378137.0
 D2R = math.pi / 180.0
+# 时钟偏移估计窗口：取窗口内 (电脑接收时刻 - 手机单调时钟) 的最小值，对应传输延迟最小的一帧
+CLOCK_OFFSET_WINDOW_NS = 30 * 1_000_000_000
 
 TOPIC_IMAGE = '/phone/camera/front/image/compressed'
+TOPIC_CAMERA_META = '/phone/camera/front/meta'
 TOPIC_IMU = '/phone/imu/data'
 TOPIC_GNSS = '/phone/gnss/fix'
 TOPIC_NAVI_INFO = '/phone/navigation/info'
@@ -48,6 +52,8 @@ TOPIC_NAVI_STATE = '/phone/navigation/state'
 TOPIC_NAVI_AUX = '/phone/navigation/aux'
 TOPIC_ROUTE = '/phone/navigation/route'
 TOPIC_ROUTE_META = '/phone/navigation/route_meta'
+TOPIC_GCJ_LOC = '/phone/location/gcj02'
+TOPIC_INS = '/phone/localization/ins'
 TOPIC_STATUS = '/phone/diagnostics/status'
 TOPIC_STATS = '/phone_bridge/stats'
 
@@ -103,6 +109,19 @@ MSG_DEFS = {
         'std_msgs/msg/Header header\nint64 path_id\nuint32 revision\nstring coord_sys\n'
         'uint32 points\nphone_msgs/msg/RouteStep[] steps\n',
     'phone_msgs/msg/PhoneStatus': 'std_msgs/msg/Header header\nstring text\n',
+    'phone_msgs/msg/GcjLocation':
+        'std_msgs/msg/Header header\nstring coord_sys\nint64 utc_ms\n'
+        'float64 latitude\nfloat64 longitude\nfloat32 altitude_m\n'
+        'float32 speed_mps\nfloat32 bearing_deg\nfloat32 h_acc_m\nuint8 source\n',
+    'phone_msgs/msg/InsState':
+        'std_msgs/msg/Header header\nstring coord_sys\nint64 utc_ms\n'
+        'float64 latitude\nfloat64 longitude\nfloat32 v_north_mps\n'
+        'float32 v_east_mps\nfloat32 heading_deg\nfloat32 accuracy_est_m\n'
+        'float32 age_s\nuint8 status\n',
+    'phone_msgs/msg/CameraMeta':
+        'std_msgs/msg/Header header\nuint32 frame_id\nint64 t_exp_ns\n'
+        'int64 exposure_ns\nint32 iso\nuint16 width\nuint16 height\n'
+        'uint8 format\nint64 clock_offset_ns\n',
     'phone_msgs/msg/StatCount': 'string name\nuint64 count\n',
     'phone_msgs/msg/BridgeStats':
         'std_msgs/msg/Header header\nstring udp_source\nstring[] tcp_clients\n'
@@ -113,6 +132,7 @@ MSG_DEFS = {
 _HEADER_DEPS = ('std_msgs/msg/Header', 'builtin_interfaces/msg/Time')
 SCHEMAS = {
     TOPIC_IMAGE: ('sensor_msgs/msg/CompressedImage', _HEADER_DEPS),
+    TOPIC_CAMERA_META: ('phone_msgs/msg/CameraMeta', _HEADER_DEPS),
     TOPIC_IMU: ('sensor_msgs/msg/Imu', _HEADER_DEPS + (
         'geometry_msgs/msg/Quaternion', 'geometry_msgs/msg/Vector3')),
     TOPIC_GNSS: ('sensor_msgs/msg/NavSatFix', _HEADER_DEPS + ('sensor_msgs/msg/NavSatStatus',)),
@@ -123,6 +143,8 @@ SCHEMAS = {
     TOPIC_NAVI_STATE: ('phone_msgs/msg/NaviState', _HEADER_DEPS),
     TOPIC_NAVI_AUX: ('phone_msgs/msg/NaviAux', _HEADER_DEPS),
     TOPIC_ROUTE_META: ('phone_msgs/msg/RouteMeta', _HEADER_DEPS + ('phone_msgs/msg/RouteStep',)),
+    TOPIC_GCJ_LOC: ('phone_msgs/msg/GcjLocation', _HEADER_DEPS),
+    TOPIC_INS: ('phone_msgs/msg/InsState', _HEADER_DEPS),
     TOPIC_STATUS: ('phone_msgs/msg/PhoneStatus', _HEADER_DEPS),
     TOPIC_STATS: ('phone_msgs/msg/BridgeStats', _HEADER_DEPS + ('phone_msgs/msg/StatCount',)),
 }
@@ -273,6 +295,7 @@ class BridgeNode(Node):
         self.counts = {t: 0 for t in NAMES}
         self.bad = 0
         self.pings = 0
+        self.tcp_pings = 0
         self.last_ping_phone_ns = None
         self.udp_src = ''
         self.tcp_clients = set()
@@ -282,6 +305,9 @@ class BridgeNode(Node):
         self.route_src_info = None
         self.route_src_steps = None
         self.route_meta_key = None
+        # 电脑时钟相对手机单调时钟的偏移估计，元素为 (电脑接收时刻, 偏移)
+        self.clock_offset_samples = collections.deque()
+        self.clock_offset_ns = 0
 
         # 统一用 Reliable：可同时兼容 Reliable 与 Best Effort 订阅端（含 Foxglove Bridge）
         sensor_qos = QoSProfile(
@@ -293,6 +319,7 @@ class BridgeNode(Node):
 
         self.pubs = {
             TOPIC_IMAGE: self.create_publisher(CompressedImage, TOPIC_IMAGE, sensor_qos),
+            TOPIC_CAMERA_META: self.create_publisher(CameraMeta, TOPIC_CAMERA_META, sensor_qos),
             TOPIC_IMU: self.create_publisher(Imu, TOPIC_IMU, sensor_qos),
             TOPIC_GNSS: self.create_publisher(NavSatFix, TOPIC_GNSS, state_qos),
             TOPIC_ROUTE: self.create_publisher(Path, TOPIC_ROUTE, state_qos),
@@ -300,6 +327,8 @@ class BridgeNode(Node):
             TOPIC_NAVI_INFO: self.create_publisher(NaviInfo, TOPIC_NAVI_INFO, state_qos),
             TOPIC_NAVI_STATE: self.create_publisher(NaviState, TOPIC_NAVI_STATE, state_qos),
             TOPIC_NAVI_AUX: self.create_publisher(NaviAux, TOPIC_NAVI_AUX, state_qos),
+            TOPIC_GCJ_LOC: self.create_publisher(GcjLocation, TOPIC_GCJ_LOC, state_qos),
+            TOPIC_INS: self.create_publisher(InsState, TOPIC_INS, sensor_qos),
             TOPIC_STATUS: self.create_publisher(PhoneStatus, TOPIC_STATUS, state_qos),
             TOPIC_STATS: self.create_publisher(BridgeStats, TOPIC_STATS, state_qos),
         }
@@ -320,7 +349,26 @@ class BridgeNode(Node):
         self.republish[topic] = msg
         self._emit(topic, msg, stamp_ns)
 
-    def handle_frame(self, ftype, seq, t_ns, payload, source):
+    def _update_clock_offset(self, t_mono_ns, recv_ns):
+        """用帧头的手机单调时钟与电脑接收时刻更新时钟偏移估计。
+
+        偏移取窗口内 (recv_ns - t_mono_ns) 的最小值：接收延迟只会让差值变大，
+        最小值对应延迟最小的一帧，误差即该帧的传输延迟。
+        """
+        if t_mono_ns <= 0 or recv_ns <= t_mono_ns:
+            return
+        samples = self.clock_offset_samples
+        samples.append((recv_ns, recv_ns - t_mono_ns))
+        while samples and recv_ns - samples[0][0] > CLOCK_OFFSET_WINDOW_NS:
+            samples.popleft()
+        best = min(off for _, off in samples)
+        with self.lock:
+            self.clock_offset_ns = best
+
+    def handle_frame(self, ftype, seq, t_ns, payload, source, recv_ns=None):
+        if recv_ns is None:
+            recv_ns = time.time_ns()
+        self._update_clock_offset(t_ns, recv_ns)
         name = NAMES.get(ftype, 'unknown_%d' % ftype)
         with self.lock:
             self.counts[ftype] = self.counts.get(ftype, 0) + 1
@@ -377,6 +425,10 @@ class BridgeNode(Node):
                 msg.lane_back = [int(x) for x in d['lane_back']]
                 msg.lane_front = [int(x) for x in d['lane_front']]
                 self._emit_and_cache(TOPIC_NAVI_AUX, msg, stamp_ns)
+            elif ftype == T_GCJ_LOC:
+                self._on_gcj_loc(payload)
+            elif ftype == T_INS:
+                self._on_ins(payload)
             elif ftype == T_STATUS:
                 msg = PhoneStatus()
                 stamp_ns = self._stamp(msg)
@@ -384,6 +436,45 @@ class BridgeNode(Node):
                 self._emit(TOPIC_STATUS, msg, stamp_ns)
         except (struct.error, ValueError) as e:
             self.get_logger().warn('帧解析失败 type=%s: %s' % (name, e))
+
+    def _on_gcj_loc(self, payload):
+        if len(payload) < 41:
+            return
+        utc_ms, lat, lon, alt, speed, bearing, h_acc, source = \
+            struct.unpack_from('<qddffffB', payload, 0)
+        msg = GcjLocation()
+        stamp_ns = self._stamp(msg)
+        msg.header.frame_id = 'gcj02'
+        msg.coord_sys = 'GCJ-02'
+        msg.utc_ms = int(utc_ms)
+        msg.latitude = float(lat)
+        msg.longitude = float(lon)
+        msg.altitude_m = float(alt)
+        msg.speed_mps = float(speed)
+        msg.bearing_deg = float(bearing)
+        msg.h_acc_m = float(h_acc)
+        msg.source = int(source)
+        self._emit(TOPIC_GCJ_LOC, msg, stamp_ns)
+
+    def _on_ins(self, payload):
+        if len(payload) < 45:
+            return
+        (utc_ms, lat, lon, vn, ve, heading, acc_est, age_s, status) = \
+            struct.unpack_from('<qddfffffB', payload, 0)
+        msg = InsState()
+        stamp_ns = self._stamp(msg)
+        msg.header.frame_id = 'gcj02'
+        msg.coord_sys = 'GCJ-02'
+        msg.utc_ms = int(utc_ms)
+        msg.latitude = float(lat)
+        msg.longitude = float(lon)
+        msg.v_north_mps = float(vn)
+        msg.v_east_mps = float(ve)
+        msg.heading_deg = float(heading)
+        msg.accuracy_est_m = float(acc_est)
+        msg.age_s = float(age_s)
+        msg.status = int(status)
+        self._emit(TOPIC_INS, msg, stamp_ns)
 
     def _on_image(self, payload):
         d = decode_image(payload)
@@ -399,6 +490,21 @@ class BridgeNode(Node):
         else:
             return
         msg.data = body
+        # 元数据先于图像发布，订阅端收到图像时即可按 frame_id 或 header.stamp 取到对应元数据
+        meta = CameraMeta()
+        meta.header.stamp.sec = stamp_ns // 1_000_000_000
+        meta.header.stamp.nanosec = stamp_ns % 1_000_000_000
+        meta.header.frame_id = 'phone_camera'
+        meta.frame_id = int(d['frame_id'])
+        meta.t_exp_ns = int(d['t_exp_ns'])
+        meta.exposure_ns = int(d['exposure_ns'])
+        meta.iso = int(d['iso'])
+        meta.width = int(d['w'])
+        meta.height = int(d['h'])
+        meta.format = int(d['fmt'])
+        with self.lock:
+            meta.clock_offset_ns = int(self.clock_offset_ns)
+        self._emit(TOPIC_CAMERA_META, meta, stamp_ns)
         self._emit(TOPIC_IMAGE, msg, stamp_ns)
 
     def _on_imu(self, payload):
@@ -530,6 +636,7 @@ class BridgeNode(Node):
                 'tcp_clients': sorted(self.tcp_clients),
                 'bad_frames': self.bad,
                 'pings': self.pings,
+                'tcp_pings': self.tcp_pings,
                 'uptime_s': None if self.last_ping_phone_ns is None else self.last_ping_phone_ns / 1e9,
                 'counts': [(NAMES[k], v) for k, v in self.counts.items() if k in NAMES and v],
             }
@@ -559,6 +666,7 @@ class BridgeNode(Node):
                 continue
             except OSError:
                 break
+            recv_ns = time.time_ns()
             parsed, _ = parse_frame(data)
             if parsed is None:
                 with self.lock:
@@ -574,6 +682,7 @@ class BridgeNode(Node):
                     s.sendto(pong, addr)
                 except OSError:
                     pass
+                self._update_clock_offset(t1, recv_ns)
                 with self.lock:
                     self.pings += 1
                     self.last_ping_phone_ns = t1
@@ -581,7 +690,7 @@ class BridgeNode(Node):
                 continue
             with self.lock:
                 self.udp_src = '%s:%d' % (addr[0], addr[1])
-            self.handle_frame(ftype, seq, t_ns, payload, 'udp')
+            self.handle_frame(ftype, seq, t_ns, payload, 'udp', recv_ns)
         s.close()
 
     def serve_tcp(self, port, stop):
@@ -618,13 +727,27 @@ class BridgeNode(Node):
                 data = self._recv_exact(conn, n)
                 if data is None:
                     break
+                recv_ns = time.time_ns()
                 parsed, _ = parse_frame(data)
                 if parsed is None:
                     with self.lock:
                         self.bad += 1
                     continue
                 ftype, seq, t_ns, payload = parsed
-                self.handle_frame(ftype, seq, t_ns, payload, 'tcp')
+                if ftype == T_PING:
+                    # ADB 通道（adb reverse）只有 TCP，PING 从这条连接进来，PONG 原路回写
+                    t1 = t_ns
+                    t2 = time.time_ns()
+                    t3 = time.time_ns()
+                    pong = make_frame(T_PONG, seq, t3, struct.pack('<qqq', t1, t2, t3))
+                    conn.sendall(struct.pack('<I', len(pong)) + pong)
+                    self._update_clock_offset(t1, recv_ns)
+                    with self.lock:
+                        self.pings += 1
+                        self.last_ping_phone_ns = t1
+                        self.tcp_pings += 1
+                    continue
+                self.handle_frame(ftype, seq, t_ns, payload, 'tcp', recv_ns)
         except (OSError, ValueError, struct.error):
             pass
         finally:

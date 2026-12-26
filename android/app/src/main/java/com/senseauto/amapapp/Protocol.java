@@ -20,6 +20,8 @@ public final class Protocol {
     public static final byte T_NAVI_STATE = 0x07;
     public static final byte T_NAVI_AUX = 0x08;
     public static final byte T_ROUTE_STEPS = 0x09;
+    public static final byte T_GCJ_LOC = 0x0A;
+    public static final byte T_INS = 0x0B;
     public static final byte T_PING = 0x10;
     public static final byte T_PONG = 0x11;
 
@@ -202,6 +204,34 @@ public final class Protocol {
             p.putInt(laneFront != null && i < laneFront.length ? laneFront[i] : 0);
         }
         return frame(T_NAVI_AUX, seq, tMonoNs, p.array());
+    }
+
+    /**
+     * GCJ-02 实时定位帧（0x0A），41 字节载荷：
+     * utcMs i64, lat f64, lon f64, alt f32, speed f32, bearing f32, hAcc f32, source u8
+     * （source：1 高德融合定位，2 原生 GNSS 转 GCJ-02）。
+     */
+    public static byte[] gcjLoc(int seq, long tMonoNs, long utcMs, double lat, double lon,
+                                float alt, float speed, float bearing, float hAcc, int source) {
+        ByteBuffer p = ByteBuffer.allocate(41).order(ByteOrder.LITTLE_ENDIAN);
+        p.putLong(utcMs).putDouble(lat).putDouble(lon);
+        p.putFloat(alt).putFloat(speed).putFloat(bearing).putFloat(hAcc).put((byte) source);
+        return frame(T_GCJ_LOC, seq, tMonoNs, p.array());
+    }
+
+    /**
+     * 手机端 INS 高频位姿帧（0x0B），45 字节载荷，坐标为 GCJ-02：
+     * utcMs i64, lat f64, lon f64, vNorth f32, vEast f32, heading f32, accEst f32, age f32, status u8
+     * （status：1 高德定位校正，2 GNSS 转 GCJ 校正，3 无定位递推）。
+     */
+    public static byte[] ins(int seq, long tMonoNs, long utcMs, double lat, double lon,
+                             float vNorth, float vEast, float heading,
+                             float accEst, float ageS, int status) {
+        ByteBuffer p = ByteBuffer.allocate(45).order(ByteOrder.LITTLE_ENDIAN);
+        p.putLong(utcMs).putDouble(lat).putDouble(lon);
+        p.putFloat(vNorth).putFloat(vEast).putFloat(heading).putFloat(accEst).putFloat(ageS)
+                .put((byte) status);
+        return frame(T_INS, seq, tMonoNs, p.array());
     }
 
     public static byte[] status(int seq, long tMonoNs, String text) {

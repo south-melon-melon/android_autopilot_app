@@ -177,6 +177,11 @@ public final class AmapCollector implements AMapLocationListener {
     public volatile double naviLat = 0, naviLon = 0;
 
     public volatile double locLat = 0, locLon = 0, locAcc = 0, locSpeed = 0, locBearing = 0;
+    private volatile InsTracker insTracker;
+
+    public void setInsTracker(InsTracker tracker) {
+        this.insTracker = tracker;
+    }
     public final AtomicLong naviCount = new AtomicLong();
 
     public volatile String ttsText = "";
@@ -1014,5 +1019,11 @@ public final class AmapCollector implements AMapLocationListener {
         locAcc = loc.getAccuracy();
         locSpeed = loc.getSpeed();
         locBearing = loc.getBearing();
+        InsTracker it = insTracker;
+        if (it != null) {
+            it.onFix(loc.getTime(), loc.getLatitude(), loc.getLongitude(), loc.getAltitude(),
+                    (float) loc.getSpeed(), (float) loc.getBearing(),
+                    (float) loc.getAccuracy(), 1);
+        }
     }
 }

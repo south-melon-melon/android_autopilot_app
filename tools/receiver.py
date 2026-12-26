@@ -18,11 +18,14 @@ VERSION = 1
 T_IMU, T_GNSS, T_NAVI, T_ROUTE, T_IMAGE, T_STATUS = 1, 2, 3, 4, 5, 6
 T_NAVI_STATE, T_NAVI_AUX = 7, 8
 T_ROUTE_STEPS = 9
+T_GCJ_LOC = 0x0A
+T_INS = 0x0B
 T_PING, T_PONG = 0x10, 0x11
 NAMES = {
     T_IMU: 'imu', T_GNSS: 'gnss', T_NAVI: 'navi', T_ROUTE: 'route',
     T_IMAGE: 'image', T_STATUS: 'status', T_NAVI_STATE: 'navi_state',
-    T_NAVI_AUX: 'navi_aux', T_ROUTE_STEPS: 'route_steps', T_PING: 'ping', T_PONG: 'pong',
+    T_NAVI_AUX: 'navi_aux', T_ROUTE_STEPS: 'route_steps',
+    T_GCJ_LOC: 'gcj_loc', T_INS: 'ins', T_PING: 'ping', T_PONG: 'pong',
 }
 NAVI_STATES = ['idle', 'calculating', 'route_ready', 'navigating', 'paused', 'arrived', 'error']
 NAVI_MODES = ['none', 'gps', 'emulator', 'cruise']
@@ -296,6 +299,16 @@ def tcp_conn_thread(rec, conn, addr):
             data = recv_exact(conn, length)
             if data is None:
                 break
+            parsed, _ = parse_frame(data)
+            # ADB 通道（adb reverse）只有 TCP，PING 也从这条连接进来，PONG 必须原路回写
+            if parsed and parsed[0] == T_PING:
+                rec.pings += 1
+                t1 = parsed[2]
+                t2 = time.time_ns()
+                t3 = time.time_ns()
+                pong = make_frame(T_PONG, parsed[1], t3, struct.pack('<qqq', t1, t2, t3))
+                conn.sendall(struct.pack('<I', len(pong)) + pong)
+                continue
             rec.handle(data, 'tcp')
     except Exception as e:
         print('[tcp] %s closed: %s' % (addr, e), flush=True)

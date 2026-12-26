@@ -225,6 +225,7 @@ class LiveState:
         self.pings = 0
         self.pongs = 0
         self.udp_src = ''
+        self.tcp_pings = 0
         self.tcp_clients = {}
         self.imu = None
         self.imu_t = 0.0
@@ -332,7 +333,7 @@ class LiveState:
             return {
                 'counts': dict(self.counts), 'bytes_in': dict(self.bytes_in),
                 'bad': self.bad, 'pings': self.pings, 'pongs': self.pongs,
-                'udp_src': self.udp_src, 'tcp_clients': list(self.tcp_clients),
+                'udp_src': self.udp_src, 'tcp_pings': self.tcp_pings, 'tcp_clients': list(self.tcp_clients),
                 'imu': self.imu, 'imu_t': self.imu_t,
                 'gnss': self.gnss, 'gnss_t': self.gnss_t,
                 'navi': self.navi, 'navi_t': self.navi_t,
@@ -496,6 +497,19 @@ class Receiver:
                 if parsed is None:
                     with self.state.lock:
                         self.state.bad += 1
+                    continue
+                if parsed[0] == T_PING:
+                    # ADB 通道（adb reverse）只有 TCP，PING 从这条连接进来，PONG 原路回写
+                    t1 = parsed[2]
+                    t2 = time.time_ns()
+                    t3 = time.time_ns()
+                    pong = make_frame(T_PONG, parsed[1], t3, struct.pack('<qqq', t1, t2, t3))
+                    conn.sendall(struct.pack('<I', len(pong)) + pong)
+                    with self.state.lock:
+                        self.state.pings += 1
+                        self.state.pongs += 1
+                        self.state.tcp_pings += 1
+                        self.state.clock_offset_ns = t1 - t2
                     continue
                 if self.recorder:
                     self.recorder.handle(data, 'tcp')
@@ -1430,9 +1444,11 @@ class ReceiverApp:
             tcp_txt = '已连接 %d 个' % len(snap['tcp_clients'])
         else:
             tcp_txt = '未连接'
+        # ADB 通道没有 UDP 小帧进来，全部帧在同一条 TCP 上，用这一点判断来源
+        channel = 'ADB(TCP)' if (snap['udp_src'] == '' or snap.get('tcp_pings')) and snap['tcp_clients'] else 'Wi-Fi'
         self.link_line.config(
-            text='UDP %s  ·  TCP %s  ·  PING %d/%d  ·  坏帧 %d' % (
-                src, tcp_txt, snap['pings'], snap['pongs'], snap['bad']))
+            text='%s  ·  UDP %s  ·  TCP %s  ·  PING %d/%d  ·  坏帧 %d' % (
+                channel, src, tcp_txt, snap['pings'], snap['pongs'], snap['bad']))
         if self.record_dir:
             self.link_info.config(text='录制：' + os.path.basename(self.record_dir))
         else:
@@ -1552,9 +1568,26 @@ def self_test():
         img = struct.pack('<IqqiHHBHH', 7, t0, 12000000, 200, w, h, 1, 0, 1) + gray
         send_tcp(make_frame(T_IMAGE, 10, t0, img))
 
+        # ADB 通道：PING 走 TCP，接收端必须在同一连接上按长度前缀回写 PONG
+        t_ping = time.time_ns()
+        send_tcp(make_frame(T_PING, 11, t_ping, b''))
+        tc.settimeout(2.0)
+        pong_head = tc.recv(4)
+        assert len(pong_head) == 4, 'PONG 分帧头缺失'
+        pong_len = struct.unpack('<I', pong_head)[0]
+        pong_body = b''
+        while len(pong_body) < pong_len:
+            more = tc.recv(pong_len - len(pong_body))
+            assert more, 'PONG 载荷截断'
+            pong_body += more
+        pong_parsed, pong_err = parse_frame(pong_body)
+        assert pong_parsed and pong_parsed[0] == T_PONG, 'TCP 上未回 PONG: %r' % (pong_err,)
+        assert len(pong_parsed[3]) == 24 and struct.unpack('<q', pong_parsed[3][:8])[0] == t_ping, 'PONG 时间戳'
+
         time.sleep(0.6)
         snap = state.snapshot()
-        assert snap['pings'] == 1 and snap['pongs'] == 1, 'ping counts'
+        assert snap['pings'] == 2 and snap['pongs'] == 2, 'ping counts'
+        assert snap['tcp_pings'] == 1, 'tcp ping count'
         assert snap['udp_src'].startswith('127.0.0.1'), 'udp src'
         assert abs(snap['imu']['az'] - 9.8) < 1e-3, 'imu az'
         assert snap['imu']['att_src'] == 1 and abs(snap['imu']['mag'][0] - 20.0) < 1e-3, 'imu att'

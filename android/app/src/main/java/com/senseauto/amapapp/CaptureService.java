@@ -30,11 +30,14 @@ public final class CaptureService extends Service {
     public ImuCollector imu;
     public GnssCollector gnss;
     public CameraCollector camera;
+    private volatile InsTracker ins;
     public AmapCollector amap;
 
     public volatile String host = "";
     public volatile int udpPort = 9100;
     public volatile int tcpPort = 9101;
+    /** 通道：0 Wi-Fi（UDP+TCP），1 ADB（单条 TCP，配合 adb reverse）。 */
+    public volatile int transportMode = NetTransport.MODE_WIFI;
 
     private HandlerThread imuThread, gnssThread, camThread;
     private boolean started = false;
@@ -58,13 +61,16 @@ public final class CaptureService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null) {
-            host = intent.getStringExtra("host") != null ? intent.getStringExtra("host") : host;
-            udpPort = intent.getIntExtra("udpPort", udpPort);
-            tcpPort = intent.getIntExtra("tcpPort", tcpPort);
-        }
-        startForegroundCompat();
+        // 一次采集只对应一个传输实例；运行中重复下发 intent 时忽略新参数，
+        // 否则界面/STATUS 显示的通道会与实际运行中的 tx 不一致（换通道须先停止采集）
         if (!started) {
+            if (intent != null) {
+                host = intent.getStringExtra("host") != null ? intent.getStringExtra("host") : host;
+                udpPort = intent.getIntExtra("udpPort", udpPort);
+                tcpPort = intent.getIntExtra("tcpPort", tcpPort);
+                transportMode = intent.getIntExtra("mode", transportMode);
+            }
+            startForegroundCompat();
             started = true;
             startCapture();
         }
@@ -95,18 +101,22 @@ public final class CaptureService extends Service {
 
     private void startCapture() {
         runStartNs = TimeSource.nowNs();
-        tx = new NetTransport(host, udpPort, tcpPort, msg -> {});
+        tx = new NetTransport(host, udpPort, tcpPort, transportMode, msg -> {});
         tx.start();
 
         imuThread = new HandlerThread("imu"); imuThread.start();
         gnssThread = new HandlerThread("gnss"); gnssThread.start();
         camThread = new HandlerThread("cam"); camThread.start();
 
+        ins = new InsTracker(tx);
         imu = new ImuCollector(this, tx, imuThread);
+        imu.setListener(ins);
         gnss = new GnssCollector(this, tx, gnssThread);
+        gnss.setInsTracker(ins);
         camera = new CameraCollector(this, tx, camThread);
         amap = AmapCollector.get(this);
         amap.setTransport(tx);
+        amap.setInsTracker(ins);
 
         imu.start();
         gnss.start();
@@ -118,7 +128,8 @@ public final class CaptureService extends Service {
         statusRun = true;
         statusThread = new Thread(this::statusLoop, "status");
         statusThread.start();
-        Log.i(TAG, "capture started host=" + host + " udp=" + udpPort + " tcp=" + tcpPort);
+        Log.i(TAG, "capture started host=" + host + " udp=" + udpPort + " tcp=" + tcpPort
+                + " mode=" + (transportMode == NetTransport.MODE_ADB ? "adb" : "wifi"));
     }
 
     /** 每秒发送一帧 STATUS 文本，供车端确认手机端采集与链路状态。 */
@@ -135,7 +146,8 @@ public final class CaptureService extends Service {
                             + " image=" + (camera != null ? camera.framesSent.get() : 0)
                             + " route=" + (amap != null ? amap.routePoints : 0)
                             + " navi_state=" + (amap != null ? amap.naviState : -1)
-                            + " tcp=" + t.tcpConnected;
+                            + " tcp=" + t.tcpConnected
+                            + " mode=" + (t.isAdbMode() ? "adb" : "wifi");
                     t.send(Protocol.T_STATUS, Protocol.status(statusSeq++, TimeSource.nowNs(), text));
                 }
                 Thread.sleep(1000);
@@ -189,6 +201,7 @@ public final class CaptureService extends Service {
                 link.put("host", host);
                 link.put("udp_port", udpPort);
                 link.put("tcp_port", tcpPort);
+                link.put("mode", tx.isAdbMode() ? "adb" : "wifi");
                 link.put("udp_sent", tx.udpSent.get());
                 link.put("tcp_connected", tx.tcpConnected);
                 link.put("tcp_sent", tx.tcpSent.get());

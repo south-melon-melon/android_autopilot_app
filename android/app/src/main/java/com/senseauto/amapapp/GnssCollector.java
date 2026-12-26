@@ -21,6 +21,7 @@ public final class GnssCollector implements LocationListener {
     private final HandlerThread thread;
     private int seq = 0;
     private volatile int satellites = 0;
+    private volatile InsTracker ins;
 
     public final AtomicLong count = new AtomicLong();
     public volatile double lastLat, lastLon, lastSpeed, lastCourse, lastAlt, lastAcc;
@@ -35,6 +36,10 @@ public final class GnssCollector implements LocationListener {
     }
 
     @SuppressLint("MissingPermission")
+    public void setInsTracker(InsTracker tracker) {
+        this.ins = tracker;
+    }
+
     public void start() {
         try {
             lm.registerGnssStatusCallback(new GnssStatus.Callback() {
@@ -86,6 +91,14 @@ public final class GnssCollector implements LocationListener {
         lastAcc = loc.getAccuracy();
         lastSats = satellites;
         lastUtcMs = loc.getTime();
+        InsTracker it = ins;
+        if (it != null) {
+            it.onFix(loc.getTime(), loc.getLatitude(), loc.getLongitude(),
+                    loc.hasAltitude() ? loc.getAltitude() : 0,
+                    loc.hasSpeed() ? loc.getSpeed() : 0f,
+                    loc.hasBearing() ? loc.getBearing() : 0f,
+                    loc.getAccuracy(), 2);
+        }
     }
 
     @Override public void onStatusChanged(String provider, int status, Bundle extras) {}

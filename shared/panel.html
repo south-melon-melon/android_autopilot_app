@@ -115,6 +115,12 @@
 
   <section id="ctrlAndroid" class="card hidden">
     <div class="card-title">采集与连接</div>
+    <label class="field"><span>通道</span>
+      <select id="inMode" onchange="applyMode()">
+        <option value="wifi">网络（Wi-Fi，UDP+TCP）</option>
+        <option value="adb">ADB（USB，单 TCP）</option>
+      </select>
+    </label>
     <label class="field"><span>车端 IP</span>
       <input id="inHost" inputmode="decimal" autocomplete="off" placeholder="例如 192.168.1.100">
     </label>
@@ -122,17 +128,12 @@
       <label class="field"><span>UDP 端口</span><input id="inUdp" inputmode="numeric" autocomplete="off"></label>
       <label class="field"><span>TCP 端口</span><input id="inTcp" inputmode="numeric" autocomplete="off"></label>
     </div>
+    <div id="adbHint" class="meta hidden">ADB 通道：全部帧走 TCP，需先在电脑执行 tools\adb_reverse.ps1 建立 adb reverse，车端 IP 固定 127.0.0.1，UDP 端口不参与。</div>
     <div class="btn-row">
       <button class="btn-primary" onclick="androidStart()">启动采集</button>
       <button onclick="androidStop()">停止</button>
       <button onclick="androidOpenNavi()">导航</button>
     </div>
-    <div class="card-title" style="margin-top:16px">算路目的地（GCJ-02）</div>
-    <div class="row2">
-      <label class="field"><span>纬度</span><input id="inLat" inputmode="decimal" autocomplete="off"></label>
-      <label class="field"><span>经度</span><input id="inLon" inputmode="decimal" autocomplete="off"></label>
-    </div>
-    <button class="btn-primary btn-block" onclick="androidRoute()">算路</button>
   </section>
 
   <section class="card">
@@ -140,7 +141,7 @@
     <canvas id="plotCanvas" width="640" height="250"></canvas>
   </section>
 
-  <section class="card">
+  <section id="routeCard" class="card">
     <div class="card-title">全局路径与当前位置</div>
     <canvas id="routeCanvas" width="460" height="250"></canvas>
   </section>
@@ -164,41 +165,57 @@
   function initControls() {
     var cfg = {};
     try { cfg = JSON.parse(localStorage.getItem('nav_cfg') || '{}'); } catch (e) { cfg = {}; }
+    $('inMode').value = cfg.mode === 'adb' ? 'adb' : 'wifi';
     $('inHost').value = cfg.host || '192.168.1.100';
     $('inUdp').value = cfg.udp || 9100;
     $('inTcp').value = cfg.tcp || 9101;
-    $('inLat').value = cfg.lat || '30.443662';
-    $('inLon').value = cfg.lon || '114.082832';
+    applyMode();
+  }
+
+  function isAdb() { return $('inMode').value === 'adb'; }
+  // ADB 通道经 adb reverse 到本机，目标地址固定 127.0.0.1，UDP 端口不参与
+  window.applyMode = function () {
+    var adb = isAdb();
+    $('adbHint').classList.toggle('hidden', !adb);
+    $('inUdp').disabled = adb;
+    if (adb) {
+      $('inHost').value = '127.0.0.1';
+      $('inHost').disabled = true;
+    } else {
+      $('inHost').disabled = false;
+      var cfg = {};
+      try { cfg = JSON.parse(localStorage.getItem('nav_cfg') || '{}'); } catch (e) { cfg = {}; }
+      if ($('inHost').value === '127.0.0.1') $('inHost').value = cfg.host || '192.168.1.100';
+    }
   }
 
   function saveControls() {
     var cfg = {
+      mode: isAdb() ? 'adb' : 'wifi',
       host: $('inHost').value.trim(), udp: parseInt($('inUdp').value, 10) || 9100,
-      tcp: parseInt($('inTcp').value, 10) || 9101, lat: $('inLat').value.trim(), lon: $('inLon').value.trim()
+      tcp: parseInt($('inTcp').value, 10) || 9101
     };
     try { localStorage.setItem('nav_cfg', JSON.stringify(cfg)); } catch (e) {}
     return cfg;
   }
 
-  window.setLaunchConfig = function (host, udp, tcp) {
-    if (host) $('inHost').value = host;
+  window.setLaunchConfig = function (host, udp, tcp, mode) {
+    if (mode === 'adb' || mode === 'wifi') $('inMode').value = mode;
+    if (host && mode !== 'adb') $('inHost').value = host;
     if (udp) $('inUdp').value = udp;
     if (tcp) $('inTcp').value = tcp;
+    applyMode();
   };
 
   window.androidStart = function () {
     var c = saveControls();
     if (!c.host) { $('inHost').focus(); return; }
-    if (window.AndroidBridge) AndroidBridge.startCapture(c.host, c.udp, c.tcp);
+    if (window.AndroidBridge) {
+      AndroidBridge.startCapture(c.host, c.udp, c.tcp, c.mode === 'adb' ? 1 : 0);
+    }
   };
   window.androidStop = function () {
     if (window.AndroidBridge) AndroidBridge.stopCapture();
-  };
-  window.androidRoute = function () {
-    var c = saveControls();
-    var lat = parseFloat(c.lat), lon = parseFloat(c.lon);
-    if (!isFinite(lat) || !isFinite(lon)) { alert('目的地坐标格式错误'); return; }
-    if (window.AndroidBridge) AndroidBridge.calculateRoute(lat, lon);
   };
   window.androidOpenNavi = function () {
     if (window.AndroidBridge) AndroidBridge.openNavi();
@@ -210,6 +227,7 @@
   function setMode(mode) {
     $('ctrlPreview').classList.toggle('hidden', mode !== 'preview');
     $('ctrlAndroid').classList.toggle('hidden', mode !== 'android');
+    $('routeCard').classList.toggle('hidden', mode !== 'preview');
   }
 
   function drawPlots(s) {
@@ -356,7 +374,8 @@
     } else {
       var k = s.link || {};
       L.push('模式 实时采集  t=' + num(h.time_s).toFixed(2) + 's');
-      L.push('链路 ' + (k.host || '') + ':' + num(k.udp_port) + '/' + num(k.tcp_port) +
+      var ch = (k.mode === 'adb') ? 'ADB(USB,单TCP)' : '网络(Wi-Fi)';
+      L.push('通道 ' + ch + '  →  ' + (k.host || '') + ':' + num(k.udp_port) + '/' + num(k.tcp_port) +
         '  UDP发=' + num(k.udp_sent) + ' TCP连=' + (k.tcp_connected ? 'true' : 'false') +
         ' TCP发=' + num(k.tcp_sent) + ' 丢=' + num(k.tcp_drop) +
         ' 偏移=' + f1(k.offset_ms) + 'ms RTT=' + f1(k.rtt_ms) + 'ms');
@@ -514,7 +533,7 @@
     updateChips(s);
     $('status').textContent = buildStatus(s);
     drawPlots(s);
-    drawRoute(s);
+    if (s.mode === 'preview') drawRoute(s);
   };
 
   function capturedStarted(s) {

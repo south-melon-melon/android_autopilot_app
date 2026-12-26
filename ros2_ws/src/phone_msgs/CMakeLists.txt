@@ -12,8 +12,11 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/RouteStep.msg"
   "msg/RouteMeta.msg"
   "msg/PhoneStatus.msg"
+  "msg/GcjLocation.msg"
+  "msg/InsState.msg"
   "msg/StatCount.msg"
   "msg/BridgeStats.msg"
+  "msg/CameraMeta.msg"
   DEPENDENCIES std_msgs
 )
 

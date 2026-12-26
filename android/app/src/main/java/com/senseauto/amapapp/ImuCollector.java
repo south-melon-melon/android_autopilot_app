@@ -18,9 +18,16 @@ public final class ImuCollector implements SensorEventListener {
     /** 组帧发送的最小间隔，纳秒。 */
     private static final long MIN_SEND_INTERVAL_NS = 9_500_000L;
 
+    public interface Listener {
+        void onImuSample(long tNs, float ax, float ay, float az,
+                         float gx, float gy, float gz,
+                         float heading, float roll, float pitch, int attitudeSrc);
+    }
+
     private final SensorManager sm;
     private final NetTransport tx;
     private final HandlerThread thread;
+    private volatile Listener listener;
     private long lastSendNs = 0;
 
     private final float[] acc = new float[3];
@@ -42,6 +49,10 @@ public final class ImuCollector implements SensorEventListener {
         this.sm = (SensorManager) ctx.getSystemService(Context.SENSOR_SERVICE);
         this.tx = tx;
         this.thread = thread;
+    }
+
+    public void setListener(Listener l) {
+        this.listener = l;
     }
 
     public void start() {
@@ -98,6 +109,14 @@ public final class ImuCollector implements SensorEventListener {
                 hasMag, src, lastHeading, lastRoll, lastPitch, mag[0], mag[1], mag[2]);
         tx.send(Protocol.T_IMU, f);
         count.incrementAndGet();
+        Listener l = listener;
+        if (l != null) {
+            try {
+                l.onImuSample(t, acc[0], acc[1], acc[2], gyr[0], gyr[1], gyr[2],
+                        lastHeading, lastRoll, lastPitch, src);
+            } catch (Throwable ignore) {
+            }
+        }
     }
 
     private void updateAttitudeFromRotVec(float[] v) {
