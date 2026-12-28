@@ -74,6 +74,159 @@
   @media (min-width: 600px) {
     .page { padding-top: 16px; }
   }
+  .panel-column { display: contents; }
+  .phone-only { display: none; }
+  @media (orientation: landscape) {
+    .android-panel {
+      --bg: #f2f2f7;
+      --card: #fff;
+      --text: #1c1c1e;
+      --muted: #545460;
+      --line: #d9d9e0;
+      --primary: #005ec7;
+      --primary-dark: #004a9e;
+      --control: #e9e9ef;
+      --selected: #dfedff;
+      --ok: #14743d;
+      --bad: #ad221b;
+      --readout: #191c22;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, sans-serif;
+    }
+    .android-panel .appbar { display: none; }
+    .android-panel .page {
+      display: grid;
+      grid-template-columns: clamp(80px, 14vw, 110px) minmax(0, 1fr) auto;
+      gap: 8px;
+      width: 100%;
+      height: 100vh;
+      max-width: none;
+      padding: 8px;
+    }
+    .android-panel .panel-column { display: block; min-width: 0; min-height: 0; }
+    .android-panel .phone-rail {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 6px;
+      overflow: auto;
+      border-radius: 16px;
+      background: var(--card);
+    }
+    .android-panel button {
+      min-height: 44px;
+      padding: 6px;
+      border: 0;
+      background: var(--control);
+      font-size: 14px;
+    }
+    .android-panel button:active { transform: none; }
+    .android-panel button:focus-visible, .android-panel select:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: -2px;
+    }
+    .android-panel .btn-primary { background: var(--primary); color: #fff; }
+    .android-panel button[aria-expanded="true"] { background: var(--selected); color: var(--primary); }
+    .android-panel #captureAction.is-running { background: var(--control); color: var(--bad); }
+    .android-panel .capture-state {
+      padding: 8px 2px;
+      font-size: 12px;
+      color: var(--muted);
+      text-align: center;
+    }
+    .android-panel #phoneCaptureState.on { color: var(--ok); }
+    .android-panel .camera-stage {
+      position: relative;
+      overflow: hidden;
+      border-radius: 18px;
+      background: #111318;
+      color: #f5f5f7;
+    }
+    .android-panel #cameraCard {
+      position: absolute;
+      inset: 0;
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      box-shadow: none;
+    }
+    .android-panel #cameraCard .card-title { display: none; }
+    .android-panel #camWrap { height: 100%; aspect-ratio: auto; border-radius: 0; background: transparent; }
+    .android-panel #camPlaceholder { color: #b8bac2; }
+    .android-panel .speed-readout {
+      position: absolute;
+      z-index: 1;
+      top: 10px;
+      left: 50%;
+      display: grid;
+      justify-items: center;
+      transform: translateX(-50%);
+      padding: 4px 14px 6px;
+      border-radius: 15px;
+      background: var(--readout);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.08;
+    }
+    .android-panel .speed-readout strong { font-size: clamp(28px, 6vw, 46px); }
+    .android-panel .speed-readout span { color: #d0d1d7; font-size: 12px; }
+    .android-panel #guidanceCard {
+      position: absolute;
+      z-index: 1;
+      inset: auto 10px 10px;
+      margin: 0;
+      padding: 9px 12px;
+      border-radius: 14px;
+      background: var(--readout);
+      box-shadow: none;
+    }
+    .android-panel #guidanceCard .card-title, .android-panel #naviMeta { display: none; }
+    .android-panel #banner { min-height: 0; padding: 0; background: none; color: inherit; }
+    .android-panel #crossImg { max-width: 92px; max-height: 70px; }
+    .android-panel .inspector {
+      width: clamp(184px, 35vw, 310px);
+      overflow: auto;
+      padding: 10px;
+      border-radius: 16px;
+      background: var(--card);
+    }
+    .android-panel .inspector .card { padding: 0; box-shadow: none; }
+    .android-panel .inspector .card-title { font-size: 15px; color: var(--text); }
+    .android-panel .page:not([data-panel]) .inspector,
+    .android-panel .page[data-panel="connection"] .diagnostics,
+    .android-panel .page[data-panel="diagnostics"] #ctrlAndroid { display: none; }
+    .android-panel #ctrlAndroid input, .android-panel #inMode {
+      width: 100%;
+      min-height: 44px;
+      padding: 8px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--card);
+      color: var(--text);
+      font-size: 16px;
+    }
+    .android-panel #ctrlAndroid input:focus { border-color: var(--primary); }
+    .android-panel #connectionError { color: var(--bad); }
+    .android-panel #ctrlAndroid .btn-row { grid-template-columns: 1fr; margin-top: 8px; }
+    .android-panel #ctrlAndroid .btn-row .phone-fallback { display: none; }
+    .android-panel .chip, .android-panel #status { background: var(--control); }
+  }
+  @media (orientation: landscape) and (prefers-color-scheme: dark) {
+    .android-panel {
+      --bg: #141417;
+      --card: #242428;
+      --text: #f5f5f7;
+      --muted: #c0c0c9;
+      --line: #55555d;
+      --primary: #005ec7;
+      --control: #39393f;
+      --selected: #204065;
+      --ok: #84e7a9;
+      --bad: #ffaaa4;
+      color-scheme: dark;
+    }
+    .android-panel button[aria-expanded="true"] { color: #b1d6ff; }
+  }
 </style>
 </head>
 <body>
@@ -82,74 +235,92 @@
   <span id="statusPill" class="pill">未采集</span>
 </header>
 <main class="page">
-  <section id="ctrlPreview" class="card hidden">
-    <div class="btn-row" style="grid-template-columns:1fr 1fr">
-      <button id="btnPause" onclick="previewCmd('toggle')">暂停</button>
-      <button onclick="previewCmd('restart')">重播</button>
+  <aside class="phone-rail phone-only" aria-label="采集与导航">
+    <div id="phoneCaptureState" class="capture-state" role="status">未采集</div>
+    <button id="captureAction" class="btn-primary" onclick="toggleCapture()">启动采集</button>
+    <button onclick="androidOpenNavi()">导航</button>
+    <button id="openConnection" aria-controls="inspector" aria-expanded="false"
+      onclick="togglePanel('connection')">连接</button>
+    <button id="openDiagnostics" aria-controls="inspector" aria-expanded="false"
+      onclick="togglePanel('diagnostics')">数据</button>
+  </aside>
+  <div class="panel-column camera-stage">
+    <section id="ctrlPreview" class="card hidden">
+      <div class="btn-row" style="grid-template-columns:1fr 1fr">
+        <button id="btnPause" onclick="previewCmd('toggle')">暂停</button>
+        <button onclick="previewCmd('restart')">重播</button>
+      </div>
+    </section>
+
+    <section id="guidanceCard" class="card">
+      <div class="card-title">导航诱导 <span id="naviTime" class="sub"></span></div>
+      <div id="banner">等待高德诱导信息</div>
+      <div id="naviMeta" class="meta hidden"></div>
+      <img id="crossImg" class="hidden" alt="路口放大">
+    </section>
+
+    <section id="cameraCard" class="card" aria-label="前视相机">
+      <div class="card-title">前视相机 <span id="camInfo" class="sub"></span></div>
+      <div id="camWrap">
+        <img id="camImg" alt="">
+        <div id="camPlaceholder">等待图像帧</div>
+      </div>
+    </section>
+    <div class="speed-readout phone-only" aria-label="GNSS 速度">
+      <strong id="phoneSpeed">—</strong>
+      <span>km/h</span>
     </div>
-  </section>
+  </div>
 
-  <section class="card">
-    <div class="card-title">导航诱导 <span id="naviTime" class="sub"></span></div>
-    <div id="banner">等待高德诱导信息</div>
-    <div id="naviMeta" class="meta hidden"></div>
-    <img id="crossImg" class="hidden" alt="路口放大">
-  </section>
+  <div id="inspector" class="panel-column inspector">
+    <section class="card diagnostics">
+      <div class="chips">
+        <div class="chip"><span class="chip-k">相机</span><span id="chipCam" class="chip-v off">0</span></div>
+        <div class="chip"><span class="chip-k">IMU</span><span id="chipImu" class="chip-v off">0</span></div>
+        <div class="chip"><span class="chip-k">GNSS</span><span id="chipGnss" class="chip-v off">0</span></div>
+        <div class="chip"><span class="chip-k">导航</span><span id="chipNavi" class="chip-v off">0</span></div>
+      </div>
+    </section>
 
-  <section class="card">
-    <div class="card-title">前视相机 <span id="camInfo" class="sub"></span></div>
-    <div id="camWrap">
-      <img id="camImg" alt="">
-      <div id="camPlaceholder">等待图像帧</div>
-    </div>
-  </section>
+    <section id="ctrlAndroid" class="card hidden">
+      <div class="card-title">采集与连接</div>
+      <label class="field"><span>通道</span>
+        <select id="inMode" onchange="applyMode()">
+          <option value="wifi">Wi-Fi</option>
+          <option value="adb">ADB（USB）</option>
+        </select>
+      </label>
+      <label class="field"><span>车端 IP</span>
+        <input id="inHost" inputmode="decimal" autocomplete="off" placeholder="例如 192.168.1.100">
+      </label>
+      <div class="row2">
+        <label class="field"><span>UDP 端口</span><input id="inUdp" inputmode="numeric" autocomplete="off"></label>
+        <label class="field"><span>TCP 端口</span><input id="inTcp" inputmode="numeric" autocomplete="off"></label>
+      </div>
+      <div id="adbHint" class="meta hidden">ADB 通道：全部帧走 TCP，需先在电脑执行 tools\adb_reverse.ps1 建立 adb reverse，车端 IP 固定 127.0.0.1，UDP 端口不参与。</div>
+      <div id="connectionError" class="meta hidden" role="alert"></div>
+      <div class="btn-row">
+        <button class="btn-primary" onclick="androidStart()">启动采集</button>
+        <button class="phone-fallback" onclick="androidStop()">停止</button>
+        <button class="phone-fallback" onclick="androidOpenNavi()">导航</button>
+      </div>
+    </section>
 
-  <section class="card">
-    <div class="chips">
-      <div class="chip"><span class="chip-k">相机</span><span id="chipCam" class="chip-v off">0</span></div>
-      <div class="chip"><span class="chip-k">IMU</span><span id="chipImu" class="chip-v off">0</span></div>
-      <div class="chip"><span class="chip-k">GNSS</span><span id="chipGnss" class="chip-v off">0</span></div>
-      <div class="chip"><span class="chip-k">导航</span><span id="chipNavi" class="chip-v off">0</span></div>
-    </div>
-  </section>
+    <section class="card diagnostics">
+      <div class="card-title">IMU 与车速曲线</div>
+      <canvas id="plotCanvas" width="640" height="250"></canvas>
+    </section>
 
-  <section id="ctrlAndroid" class="card hidden">
-    <div class="card-title">采集与连接</div>
-    <label class="field"><span>通道</span>
-      <select id="inMode" onchange="applyMode()">
-        <option value="wifi">网络（Wi-Fi，UDP+TCP）</option>
-        <option value="adb">ADB（USB，单 TCP）</option>
-      </select>
-    </label>
-    <label class="field"><span>车端 IP</span>
-      <input id="inHost" inputmode="decimal" autocomplete="off" placeholder="例如 192.168.1.100">
-    </label>
-    <div class="row2">
-      <label class="field"><span>UDP 端口</span><input id="inUdp" inputmode="numeric" autocomplete="off"></label>
-      <label class="field"><span>TCP 端口</span><input id="inTcp" inputmode="numeric" autocomplete="off"></label>
-    </div>
-    <div id="adbHint" class="meta hidden">ADB 通道：全部帧走 TCP，需先在电脑执行 tools\adb_reverse.ps1 建立 adb reverse，车端 IP 固定 127.0.0.1，UDP 端口不参与。</div>
-    <div class="btn-row">
-      <button class="btn-primary" onclick="androidStart()">启动采集</button>
-      <button onclick="androidStop()">停止</button>
-      <button onclick="androidOpenNavi()">导航</button>
-    </div>
-  </section>
+    <section id="routeCard" class="card">
+      <div class="card-title">全局路径与当前位置</div>
+      <canvas id="routeCanvas" width="460" height="250"></canvas>
+    </section>
 
-  <section class="card">
-    <div class="card-title">IMU 与车速曲线</div>
-    <canvas id="plotCanvas" width="640" height="250"></canvas>
-  </section>
-
-  <section id="routeCard" class="card">
-    <div class="card-title">全局路径与当前位置</div>
-    <canvas id="routeCanvas" width="460" height="250"></canvas>
-  </section>
-
-  <section class="card">
-    <div class="card-title">状态详情</div>
-    <pre id="status"></pre>
-  </section>
+    <section class="card diagnostics">
+      <div class="card-title">状态详情</div>
+      <pre id="status"></pre>
+    </section>
+  </div>
 </main>
 <script>
 (function () {
@@ -192,12 +363,45 @@
   function saveControls() {
     var cfg = {
       mode: isAdb() ? 'adb' : 'wifi',
-      host: $('inHost').value.trim(), udp: parseInt($('inUdp').value, 10) || 9100,
-      tcp: parseInt($('inTcp').value, 10) || 9101
+      host: $('inHost').value.trim(),
+      udp: Number($('inUdp').value.trim() || 9100),
+      tcp: Number($('inTcp').value.trim() || 9101)
     };
+    if (!cfg.host) { showConnectionError('请输入车端 IP。', 'inHost'); return null; }
+    if (!validPort(cfg.tcp)) { showConnectionError('TCP 端口须为 1 至 65535 的整数。', 'inTcp'); return null; }
+    if (cfg.mode === 'wifi' && !validPort(cfg.udp)) {
+      showConnectionError('UDP 端口须为 1 至 65535 的整数。', 'inUdp');
+      return null;
+    }
+    if (!validPort(cfg.udp)) cfg.udp = 9100;
+    $('connectionError').classList.add('hidden');
     try { localStorage.setItem('nav_cfg', JSON.stringify(cfg)); } catch (e) {}
     return cfg;
   }
+
+  function validPort(port) {
+    return Number.isInteger(port) && port >= 1 && port <= 65535;
+  }
+
+  function setPanel(panel) {
+    var page = $('inspector').parentElement;
+    if (panel) page.dataset.panel = panel;
+    else delete page.dataset.panel;
+    $('openConnection').setAttribute('aria-expanded', panel === 'connection');
+    $('openDiagnostics').setAttribute('aria-expanded', panel === 'diagnostics');
+  }
+
+  function showConnectionError(message, inputId) {
+    setPanel('connection');
+    $('connectionError').textContent = message;
+    $('connectionError').classList.remove('hidden');
+    $(inputId).focus();
+  }
+
+  window.togglePanel = function (panel) {
+    var current = $('inspector').parentElement.dataset.panel;
+    setPanel(current === panel ? '' : panel);
+  };
 
   window.setLaunchConfig = function (host, udp, tcp, mode) {
     if (mode === 'adb' || mode === 'wifi') $('inMode').value = mode;
@@ -209,13 +413,17 @@
 
   window.androidStart = function () {
     var c = saveControls();
-    if (!c.host) { $('inHost').focus(); return; }
-    if (window.AndroidBridge) {
+    if (c && window.AndroidBridge) {
       AndroidBridge.startCapture(c.host, c.udp, c.tcp, c.mode === 'adb' ? 1 : 0);
+      setPanel('');
     }
   };
   window.androidStop = function () {
     if (window.AndroidBridge) AndroidBridge.stopCapture();
+  };
+  window.toggleCapture = function () {
+    if ($('captureAction').classList.contains('is-running')) window.androidStop();
+    else window.androidStart();
   };
   window.androidOpenNavi = function () {
     if (window.AndroidBridge) AndroidBridge.openNavi();
@@ -225,6 +433,7 @@
   };
 
   function setMode(mode) {
+    document.body.classList.toggle('android-panel', mode === 'android');
     $('ctrlPreview').classList.toggle('hidden', mode !== 'preview');
     $('ctrlAndroid').classList.toggle('hidden', mode !== 'android');
     $('routeCard').classList.toggle('hidden', mode !== 'preview');
@@ -403,7 +612,7 @@
     }
     var cam = s.cam || {};
     if (s.mode === 'preview') {
-      L.push('CAM  5 Hz 1280x720 彩色  已接入 ' + num(c.image) + ' 帧');
+      L.push('CAM  1280x720 彩色  已接入 ' + num(c.image) + ' 帧');
     } else {
       L.push('CAM  ' + (cam.state || '-') + ' ' + (cam.info || '') +
         ' 进=' + num(cam['in']) + ' 发=' + num(cam.sent) + ' 略=' + num(cam.skipped));
@@ -493,6 +702,12 @@
       $('naviTime').textContent = 't=' + num(h.time_s).toFixed(1) + 's';
       var active = s.cam && s.cam.state && s.cam.state !== '未启动' && s.cam.state !== '已停止';
       setPill(active ? '采集中' : '未采集', active ? 'on' : '');
+      $('phoneCaptureState').textContent = active ? '采集中' : '未采集';
+      $('phoneCaptureState').classList.toggle('on', !!active);
+      $('captureAction').textContent = active ? '停止采集' : '启动采集';
+      $('captureAction').classList.toggle('is-running', !!active);
+      var fix = s.gnss;
+      $('phoneSpeed').textContent = fix && fix.speed_valid ? Math.round(fix.speed * 3.6) : '—';
     }
     var navi = s.navi;
     if (navi) {
@@ -532,7 +747,7 @@
     }
     updateChips(s);
     $('status').textContent = buildStatus(s);
-    drawPlots(s);
+    if (s.mode === 'preview' || $('plotCanvas').getClientRects().length) drawPlots(s);
     if (s.mode === 'preview') drawRoute(s);
   };
 
@@ -553,7 +768,7 @@
 
   initControls();
   window.updatePanel({
-    mode: 'preview', paused: false,
+    mode: window.AndroidBridge ? 'android' : 'preview', paused: false,
     header: { source: '未加载', time_s: 0, duration_s: 0 },
     counts: { imu: 0, gnss: 0, navi: 0, image: 0, route: 0 },
     plots: { imu_t: [], imu_ax: [], imu_gz: [], gnss_t: [], gnss_speed: [], cursor_t: 0, duration: 1 },

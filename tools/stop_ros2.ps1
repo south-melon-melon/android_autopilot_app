@@ -26,8 +26,9 @@ $daemonStopped = $false
 $daemonNotRunning = $false
 if ($envDir -and (Test-Path "$ros2Dir\Scripts\ros2.exe")) {
     try {
-        $env:PATH = "$envDir;$envDir\Library\bin;$envDir\Scripts;$env:PATH"
+        $env:COLCON_PYTHON_EXECUTABLE = "$envDir\python.exe"
         $env:CONDA_PREFIX = $envDir
+        $env:PATH = "$envDir;$env:PATH"
         if (Test-Path "$ros2Dir\local_setup.ps1") { . "$ros2Dir\local_setup.ps1" }
         $out = & "$ros2Dir\Scripts\ros2.exe" daemon stop 2>&1
         $txt = ($out | Out-String).Trim()

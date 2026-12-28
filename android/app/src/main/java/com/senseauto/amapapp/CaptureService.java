@@ -229,6 +229,9 @@ public final class CaptureService extends Service {
                 o.put("n", gnss.count.get());
                 o.put("lat", gnss.lastLat); o.put("lon", gnss.lastLon);
                 o.put("speed", gnss.lastSpeed); o.put("course", gnss.lastCourse);
+                long speedFixNs = gnss.lastSpeedFixNs;
+                long speedAgeNs = TimeSource.nowNs() - speedFixNs;
+                o.put("speed_valid", speedFixNs > 0 && speedAgeNs >= 0 && speedAgeNs <= 3_000_000_000L);
                 o.put("acc", gnss.lastAcc); o.put("sats", gnss.lastSats);
                 root.put("gnss", o);
             } else {

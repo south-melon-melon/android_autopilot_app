@@ -58,7 +58,7 @@ import java.util.List;
 
 /**
  * 原生导航页：AMapNaviView 承担地图与导航显示。
- * 底部面板可收起：搜索目的地、选择方案、开始导航；收起后地图可见，用于对比路线。
+ * 地图旁的侧栏用于搜索目的地、选择方案和开始导航。
  * 导航状态由进程级单例 AmapCollector 持有，切回数据页不中断导航。
  */
 public class NaviActivity extends Activity {
@@ -74,25 +74,33 @@ public class NaviActivity extends Activity {
             PathPlanningStrategy.DRIVING_NO_EXPRESS_WAYS
     };
     private static final int MAX_RESULTS = 5;
+    private static final int PAGE = 0xFFF2F2F7;
+    private static final int SURFACE = 0xFFFFFFFF;
+    private static final int INK = 0xFF1C1C1E;
+    private static final int SECONDARY = 0xFF545460;
+    private static final int CONTROL = 0xFFE9E9EF;
+    private static final int ACCENT = 0xFF005EC7;
+    private static final int SELECTION = 0xFFDFEDFF;
 
     private AMapNaviView naviView;
     private AMap amap;
     private Marker destMarker;
     private AmapCollector core;
 
-    private LinearLayout sheet, sheetBody, resultsBox, plansBox, histRow, actRow;
-    private ScrollView resultsScroll;
+    private LinearLayout sheetBody, resultsBox, plansBox, histRow, actRow;
+    private ScrollView planningScroll;
     private LinearLayout strategyRow;
     private HorizontalScrollView histWrap;
     private TextView stateLine, destView, emptyHint;
     private EditText edSearch;
     private Spinner spStrategy;
     private Button btnCalc, btnStart, btnEmu, btnCruise, btnToggle;
-    private Button btnPauseTop, btnStopTop, btnVoice, btnRecalc;
+    private Button btnPauseTop, btnStopTop, btnVoice, btnRecalc, btnPanel;
 
     private String destName = "";
     private double destLat = 0, destLon = 0;
     private boolean sheetExpanded = true;
+    private boolean plannerVisible = true;
     private boolean searchMode = false;
     private int searchToken = 0;
 
@@ -283,9 +291,9 @@ public class NaviActivity extends Activity {
         b.setMinHeight(dp(44));
         b.setMinimumHeight(dp(44));
         b.setPadding(dp(8), dp(4), dp(8), dp(4));
-        b.setTextColor(primary ? 0xFFFFFFFF : 0xFF1F2937);
-        b.setBackground(roundBg(primary ? 0xFF1F6FEB : 0xFFF3F4F6,
-                primary ? 0xFF1F6FEB : 0xFFE5E7EB, 12));
+        b.setTextColor(primary ? SURFACE : INK);
+        b.setBackground(roundBg(primary ? ACCENT : CONTROL, 0, 12));
+        b.setStateListAnimator(null);
         if (l != null) b.setOnClickListener(l);
         return b;
     }
@@ -293,8 +301,6 @@ public class NaviActivity extends Activity {
     private Button makeChip(String text, View.OnClickListener l) {
         Button b = makeBtn(text, l, false);
         b.setTextSize(13);
-        b.setMinHeight(dp(38));
-        b.setMinimumHeight(dp(38));
         b.setPadding(dp(12), dp(4), dp(12), dp(4));
         return b;
     }
@@ -323,20 +329,23 @@ public class NaviActivity extends Activity {
 
     private LinearLayout buildUi() {
         LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFFF3F4F6);
+        root.setOrientation(LinearLayout.HORIZONTAL);
+        root.setBackgroundColor(PAGE);
+        root.setPadding(dp(8), dp(8), dp(8), dp(8));
 
-        // 顶部操作栏：常驻一行，导航中追加一行暂停/结束；下方一行状态文字
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.VERTICAL);
-        top.setBackgroundColor(0xFFFFFFFF);
-        top.setPadding(dp(8), dp(6), dp(8), dp(4));
-
-        LinearLayout row1 = new LinearLayout(this);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
-        Button btnData = makeBtn("数据", v -> finish());
+        ScrollView railScroll = new ScrollView(this);
+        railScroll.setBackground(roundBg(SURFACE, 0, 16));
+        LinearLayout rail = new LinearLayout(this);
+        rail.setOrientation(LinearLayout.VERTICAL);
+        rail.setPadding(dp(6), dp(6), dp(6), dp(6));
+        Button btnData = makeBtn("采集", v -> finish());
+        btnPanel = makeBtn("路线", v -> {
+            plannerVisible = !plannerVisible;
+            overviewPending = core.naviState == AmapCollector.ST_ROUTE_READY;
+            applyPanelVisibility();
+        });
         Button btnOverview = makeBtn("全览", v -> showOverview());
-        btnVoice = makeBtn("语音:开", v -> { core.setVoiceEnabled(!core.voiceOn); refreshUi(); });
+        btnVoice = makeBtn("语音：开", v -> { core.setVoiceEnabled(!core.voiceOn); refreshUi(); });
         btnRecalc = makeBtn("重算", v -> core.reCalculateRoute(currentStrategy()));
         btnPauseTop = makeBtn("暂停", v -> {
             if (core.naviState == AmapCollector.ST_PAUSED) core.resumeNavi();
@@ -344,63 +353,46 @@ public class NaviActivity extends Activity {
             refreshUi();
         });
         btnStopTop = makeBtn("结束导航", v -> { core.stopNavi(); refreshUi(); });
-        btnStopTop.setTextColor(0xFFDC2626);
-        btnStopTop.setBackground(roundBg(0xFFFDECEC, 0xFFF5C2C2, 12));
+        btnStopTop.setTextColor(0xFFAD221B);
+        for (Button button : new Button[]{btnData, btnPanel, btnOverview, btnVoice,
+                btnRecalc, btnPauseTop, btnStopTop}) {
+            rail.addView(button, fullLp(0, 6));
+        }
+        railScroll.addView(rail);
+        int screenWidth = getResources().getConfiguration().screenWidthDp;
+        int railWidth = Math.max(80, Math.min(110, Math.round(screenWidth * 0.14f)));
+        LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(
+                dp(railWidth), LinearLayout.LayoutParams.MATCH_PARENT);
+        railLp.rightMargin = dp(8);
+        root.addView(railScroll, railLp);
 
-        row1.addView(btnData, weightLp(1f, 6));
-        row1.addView(btnOverview, weightLp(1f, 6));
-        row1.addView(btnVoice, weightLp(1f, 6));
-        row1.addView(btnRecalc, weightLp(1f, 0));
-        top.addView(row1);
-
-        LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.addView(btnPauseTop, weightLp(1f, 6));
-        row2.addView(btnStopTop, weightLp(1f, 0));
-        top.addView(row2, fullLp(6, 0));
-
-        stateLine = makeText("", 12, 0xFF4B5563);
+        stateLine = makeText("", 13, SECONDARY);
         stateLine.setMaxLines(2);
         stateLine.setEllipsize(TextUtils.TruncateAt.END);
-        top.addView(stateLine, fullLp(4, 2));
-
-        root.addView(top, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        stateLine.setPadding(dp(10), dp(6), dp(10), dp(6));
+        stateLine.setBackground(roundBg(SURFACE, 0, 12));
 
         FrameLayout mapBox = new FrameLayout(this);
         naviView = new AMapNaviView(this);
         mapBox.addView(naviView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        ScrollView sv = new ScrollView(this);
-        sv.setVerticalScrollBarEnabled(false);
-        sheet = new LinearLayout(this);
+        planningScroll = new ScrollView(this);
+        planningScroll.setBackground(roundBg(SURFACE, 0, 16));
+        LinearLayout sheet = new LinearLayout(this);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable sheetBg = new GradientDrawable();
-        sheetBg.setColor(0xFFFFFFFF);
-        int r = dp(16);
-        sheetBg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
-        sheet.setBackground(sheetBg);
-        sheet.setPadding(dp(12), dp(6), dp(12), dp(12));
-        sheet.setElevation(dp(8));
+        sheet.setPadding(dp(10), dp(8), dp(10), dp(10));
 
         // 把手行：状态摘要 + 收起/展开
         LinearLayout handle = new LinearLayout(this);
         handle.setOrientation(LinearLayout.HORIZONTAL);
         handle.setGravity(Gravity.CENTER_VERTICAL);
-        View grip = new View(this);
-        grip.setBackground(roundBg(0xFFD1D5DB, 0, 2));
-        LinearLayout.LayoutParams gripLp = new LinearLayout.LayoutParams(dp(36), dp(4));
-        gripLp.setMargins(0, 0, dp(8), 0);
-        handle.addView(grip, gripLp);
-        TextView handleTitle = makeText("路线规划", 15, 0xFF111827);
+        TextView handleTitle = makeText("路线规划", 16, INK);
         handleTitle.setTypeface(null, android.graphics.Typeface.BOLD);
         handle.addView(handleTitle, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         btnToggle = makeBtn("收起", v -> setSheetExpanded(!sheetExpanded));
         btnToggle.setTextSize(13);
-        btnToggle.setMinHeight(dp(36));
-        btnToggle.setMinimumHeight(dp(36));
         handle.addView(btnToggle);
         handle.setOnClickListener(v -> setSheetExpanded(!sheetExpanded));
         sheet.addView(handle, fullLp(0, 6));
@@ -413,13 +405,14 @@ public class NaviActivity extends Activity {
         searchRow.setGravity(Gravity.CENTER_VERTICAL);
         edSearch = new EditText(this);
         edSearch.setHint("搜索目的地，如 光谷广场");
-        edSearch.setHintTextColor(0xFF9CA3AF);
+        edSearch.setTextColor(INK);
+        edSearch.setHintTextColor(SECONDARY);
         edSearch.setTextSize(15);
         edSearch.setSingleLine(true);
-        edSearch.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        edSearch.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         edSearch.setPadding(dp(10), dp(8), dp(10), dp(8));
         edSearch.setMinHeight(dp(46));
-        edSearch.setBackground(roundBg(0xFFF3F4F6, 0xFFE5E7EB, 12));
+        edSearch.setBackground(roundBg(CONTROL, 0, 12));
         edSearch.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
@@ -446,29 +439,22 @@ public class NaviActivity extends Activity {
         searchRow.addView(btnSearch, new LinearLayout.LayoutParams(dp(76), dp(46)));
         sheetBody.addView(searchRow, fullLp(0, 6));
 
-        destView = makeText("", 12, 0xFF6B7280);
+        destView = makeText("", 13, SECONDARY);
         destView.setSingleLine(true);
         destView.setEllipsize(TextUtils.TruncateAt.END);
         sheetBody.addView(destView, fullLp(0, 6));
 
         resultsBox = new LinearLayout(this);
         resultsBox.setOrientation(LinearLayout.VERTICAL);
-        // 结果列表限高并可滚动，键盘弹出时地图仍保留可见区域
-        resultsScroll = new ScrollView(this);
-        resultsScroll.addView(resultsBox);
-        sheetBody.addView(resultsScroll, fullLp(0, 6));
-        emptyHint = makeText("", 13, 0xFF6B7280);
+        sheetBody.addView(resultsBox, fullLp(0, 6));
+        emptyHint = makeText("", 13, SECONDARY);
         emptyHint.setVisibility(View.GONE);
         sheetBody.addView(emptyHint, fullLp(0, 6));
-
-        TextView mapHint = makeText("点击地图也可选目的地", 12, 0xFF6B7280);
-        mapHint.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
-        sheetBody.addView(mapHint, fullLp(0, 4));
 
         strategyRow = new LinearLayout(this);
         strategyRow.setOrientation(LinearLayout.HORIZONTAL);
         strategyRow.setGravity(Gravity.CENTER_VERTICAL);
-        strategyRow.addView(makeText("策略", 13, 0xFF374151));
+        strategyRow.addView(makeText("策略", 13, INK));
         spStrategy = new Spinner(this);
         spStrategy.setMinimumHeight(dp(44));
         ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
@@ -512,12 +498,21 @@ public class NaviActivity extends Activity {
         sheet.addView(actRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
 
-        sv.addView(sheet);
-        // 面板与地图上下排布而不是覆盖在地图上：选路线时地图始终完整可见
-        root.addView(mapBox, new LinearLayout.LayoutParams(
+        planningScroll.addView(sheet);
+        LinearLayout mapColumn = new LinearLayout(this);
+        mapColumn.setOrientation(LinearLayout.VERTICAL);
+        mapBox.setBackground(roundBg(SURFACE, 0, 18));
+        mapBox.setClipToOutline(true);
+        mapColumn.addView(mapBox, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-        root.addView(sv, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        mapColumn.addView(stateLine, fullLp(6, 0));
+        root.addView(mapColumn, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+        int plannerWidth = Math.max(218, Math.min(310, Math.round(screenWidth * 0.37f)));
+        LinearLayout.LayoutParams plannerLp = new LinearLayout.LayoutParams(
+                dp(plannerWidth), LinearLayout.LayoutParams.MATCH_PARENT);
+        plannerLp.leftMargin = dp(8);
+        root.addView(planningScroll, plannerLp);
         return root;
     }
 
@@ -543,6 +538,7 @@ public class NaviActivity extends Activity {
 
     /** 选定目的地；autoCalc 为真时立即算路并收起面板。 */
     private void selectDest(String name, double lat, double lon, boolean autoCalc) {
+        plannerVisible = true;
         destName = name == null ? "" : name;
         destLat = lat;
         destLon = lon;
@@ -580,9 +576,6 @@ public class NaviActivity extends Activity {
     private void exitSearchMode() {
         searchMode = false;
         resultsBox.removeAllViews();
-        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) resultsScroll.getLayoutParams();
-        lp.height = 0;
-        resultsScroll.setLayoutParams(lp);
         emptyHint.setText("");
         emptyHint.setVisibility(View.GONE);
         applyPanelVisibility();
@@ -684,17 +677,12 @@ public class NaviActivity extends Activity {
 
     private void showResults(List<Object[]> rows, String emptyText) {
         resultsBox.removeAllViews();
-        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) resultsScroll.getLayoutParams();
         if (rows.isEmpty()) {
-            lp.height = 0;
-            resultsScroll.setLayoutParams(lp);
             emptyHint.setText(emptyText);
             emptyHint.setVisibility(View.VISIBLE);
             applySheetInsets();
             return;
         }
-        lp.height = Math.min(rows.size(), 3) * dp(64);
-        resultsScroll.setLayoutParams(lp);
         emptyHint.setVisibility(View.GONE);
         for (Object[] row : rows) {
             final String name = (String) row[0];
@@ -705,18 +693,18 @@ public class NaviActivity extends Activity {
             item.setOrientation(LinearLayout.VERTICAL);
             item.setPadding(dp(4), dp(8), dp(4), dp(8));
             item.setMinimumHeight(dp(52));
-            TextView nameView = makeText(name, 15, 0xFF111827);
+            TextView nameView = makeText(name, 15, INK);
             nameView.setSingleLine(true);
             nameView.setEllipsize(TextUtils.TruncateAt.END);
             item.addView(nameView);
             if (!TextUtils.isEmpty(addr)) {
-                TextView addrView = makeText(addr, 12, 0xFF6B7280);
+                TextView addrView = makeText(addr, 12, SECONDARY);
                 addrView.setSingleLine(true);
                 addrView.setEllipsize(TextUtils.TruncateAt.END);
                 item.addView(addrView);
             }
             View divider = new View(this);
-            divider.setBackgroundColor(0xFFE5E7EB);
+            divider.setBackgroundColor(CONTROL);
             resultsBox.addView(item, fullLp(0, 0));
             resultsBox.addView(divider, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
@@ -816,7 +804,7 @@ public class NaviActivity extends Activity {
         if (sheetExpanded == expanded) return;
         sheetExpanded = expanded;
         btnToggle.setText(expanded ? "收起" : "展开");
-        // 面板伸缩会改变地图高度，路线就绪时重新把整条路线缩放到可见区域
+        // 路线就绪时将整条路线缩放到可见地图内。
         if (core.naviState == AmapCollector.ST_ROUTE_READY) overviewPending = true;
         applyPanelVisibility();
     }
@@ -826,7 +814,14 @@ public class NaviActivity extends Activity {
         int st = core.naviState;
         boolean navigating = (st == AmapCollector.ST_NAVIGATING || st == AmapCollector.ST_PAUSED);
         boolean planning = !navigating && st != AmapCollector.ST_ARRIVED;
-        sheet.setVisibility(planning ? View.VISIBLE : View.GONE);
+        boolean plannerOpen = planning && plannerVisible;
+        btnPanel.setVisibility(planning ? View.VISIBLE : View.GONE);
+        if (btnPanel.isSelected() != plannerOpen) {
+            btnPanel.setSelected(plannerOpen);
+            btnPanel.setTextColor(plannerOpen ? ACCENT : INK);
+            btnPanel.setBackground(roundBg(plannerOpen ? SELECTION : CONTROL, 0, 12));
+        }
+        planningScroll.setVisibility(plannerOpen ? View.VISIBLE : View.GONE);
         sheetBody.setVisibility(sheetExpanded ? View.VISIBLE : View.GONE);
         boolean searching = searchMode && sheetExpanded;
         resultsBox.setVisibility(searching ? View.VISIBLE : View.GONE);
@@ -874,7 +869,7 @@ public class NaviActivity extends Activity {
         int st = core.naviState;
         boolean navigating = (st == AmapCollector.ST_NAVIGATING || st == AmapCollector.ST_PAUSED);
 
-        // 规划态隐藏高德内置诱导布局，避免空白 HUD 遮挡顶部按钮与底部面板；
+        // 规划态隐藏高德内置诱导布局。
         // 巡航态没有路线，内置转向提示只显示占位文字，同样隐藏
         boolean wantLayout = navigating || st == AmapCollector.ST_ARRIVED;
         boolean cruise = core.naviMode == AmapCollector.MODE_CRUISE;
@@ -919,8 +914,7 @@ public class NaviActivity extends Activity {
         btnPauseTop.setVisibility(showPause ? View.VISIBLE : View.GONE);
         btnPauseTop.setText(st == AmapCollector.ST_PAUSED ? "继续" : "暂停");
         btnStopTop.setVisibility(showStop ? View.VISIBLE : View.GONE);
-        ((View) btnPauseTop.getParent()).setVisibility(showStop ? View.VISIBLE : View.GONE);
-        btnVoice.setText(core.voiceOn ? "语音:开" : "语音:关");
+        btnVoice.setText(core.voiceOn ? "语音：开" : "语音：关");
 
         boolean hasPlans = !core.plans.isEmpty();
         boolean busy = st == AmapCollector.ST_CALCULATING;
@@ -985,9 +979,8 @@ public class NaviActivity extends Activity {
             b.setPadding(dp(12), dp(6), dp(12), dp(6));
             b.setMinHeight(dp(44));
             b.setMinimumHeight(dp(44));
-            b.setTextColor(i == sel ? 0xFF1F5FBF : 0xFF1A1A1A);
-            b.setBackground(roundBg(i == sel ? 0xFFE8F0FE : 0xFFF3F4F6,
-                    i == sel ? 0xFF1F6FEB : 0xFFE5E7EB, 12));
+            b.setTextColor(i == sel ? ACCENT : INK);
+            b.setBackground(roundBg(i == sel ? SELECTION : CONTROL, 0, 12));
             b.setEnabled(canSelect);
             b.setOnClickListener(v -> {
                 core.selectPlan(idx);

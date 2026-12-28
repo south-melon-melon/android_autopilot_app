@@ -8,27 +8,21 @@ param(
     [string]$FoxgloveHost = '127.0.0.1'
 )
 $ErrorActionPreference = 'Stop'
-$envDir = $env:CONDA_PREFIX
+if (-not $env:CONDA_PREFIX) { throw '请先激活包含 ROS 2 依赖的 conda 环境。' }
+$py = Join-Path $env:CONDA_PREFIX 'python.exe'
 $ros2Dir = 'C:\dev\ros2_lyrical'
-if (-not $envDir -or -not (Test-Path "$envDir\python.exe")) { throw "缺少 ROS 2 conda 环境：$envDir" }
+if (-not (Test-Path $py)) { throw "缺少 py312 解释器：$py" }
 if (-not (Test-Path "$ros2Dir\local_setup.ps1")) { throw "缺少 ROS 2 安装目录：$ros2Dir" }
 
-$ros2Path = @(
-    $envDir,
-    "$envDir\Library\mingw-w64\bin",
-    "$envDir\Library\usr\bin",
-    "$envDir\Library\bin",
-    "$envDir\Scripts",
-    "$envDir\bin"
-) -join ';'
+$env:COLCON_PYTHON_EXECUTABLE = $py
+$env:CONDA_PREFIX = Split-Path -Parent $py
 $sysPath = ($env:PATH -split ';' | Where-Object { $_ -and $_ -notmatch 'miniconda|ros2_lyrical' }) -join ';'
-$env:PATH = "$ros2Path;$sysPath"
-$env:CONDA_PREFIX = $envDir
+$env:PATH = ((@("$ros2Dir\bin", "$ros2Dir\Scripts") + @($sysPath)) -join ';')
 . "$ros2Dir\local_setup.ps1"
 $wsSetup = Join-Path $PSScriptRoot '..\ros2_ws\install\local_setup.ps1'
 if (-not (Test-Path $wsSetup)) { throw "缺少 phone_msgs 工作空间，请先编译 ros2_ws：$wsSetup" }
 . $wsSetup
 
-& "$envDir\python.exe" "$PSScriptRoot\ros2_bridge.py" `
+& $py "$PSScriptRoot\ros2_bridge.py" `
     --udp-port $UdpPort --tcp-port $TcpPort `
     --foxglove-host $FoxgloveHost --foxglove-port $FoxglovePort

@@ -1,5 +1,7 @@
 package com.senseauto.amapapp;
 
+import android.util.Log;
+
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
@@ -11,7 +13,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -47,6 +48,7 @@ public final class NetTransport {
     private final ArrayBlockingQueue<byte[]> tcpRouteQueue = new ArrayBlockingQueue<>(16);
     // Wi-Fi 模式的 UDP 队列 / ADB 模式的小帧队列，二者同构：满时丢最旧
     private final ArrayBlockingQueue<byte[]> udpQueue = new ArrayBlockingQueue<>(1024);
+    private final Object tcpWake = new Object();
     private Thread udpRxThread, udpPingThread, udpTxThread, tcpThread, tcpRxThread;
 
     public final AtomicLong udpSent = new AtomicLong();
@@ -124,6 +126,14 @@ public final class NetTransport {
             // 小帧队列：Wi-Fi 模式由 udp-tx 发出，ADB 模式由 tcp-tx 发出。
             // 高德回调在主线程，网络发送必须走后台线程，否则触发 NetworkOnMainThreadException
             enqueueUdp(frame);
+            return;
+        }
+        wakeTcp();
+    }
+
+    private void wakeTcp() {
+        synchronized (tcpWake) {
+            tcpWake.notify();
         }
     }
 
@@ -144,6 +154,7 @@ public final class NetTransport {
             if (dropped != null) udpDropped.incrementAndGet();
             udpQueue.offer(frame);
         }
+        if (mode == MODE_ADB) wakeTcp();
     }
 
     // ---------------------------------------------------------------- Wi-Fi：UDP
@@ -238,28 +249,39 @@ public final class NetTransport {
         return true;
     }
 
+    private byte[] takeTcpFrame() throws InterruptedException {
+        synchronized (tcpWake) {
+            while (running) {
+                // 路径、ADB 小帧和图像共用一个唤醒信号，任一队列入帧都能唤醒发送线程。
+                byte[] frame = tcpRouteQueue.poll();
+                if (frame == null && mode == MODE_ADB) frame = udpQueue.poll();
+                if (frame == null) frame = tcpImageQueue.poll();
+                if (frame != null) return frame;
+                tcpWake.wait();
+            }
+            return null;
+        }
+    }
+
     private void tcpLoop() {
+        ByteBuffer length = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
         while (running) {
             try {
                 if (!ensureTcp()) return;
-                byte[] frame = tcpRouteQueue.poll();
-                // 优先级：路径 > 小帧 > 图像。小帧体积小且频率高，排在图像之后会把 IMU 拖出上百毫秒
-                if (frame == null && mode == MODE_ADB) frame = udpQueue.poll();
-                if (frame == null) frame = tcpImageQueue.poll();
-                if (frame == null) {
-                    // 空闲等待：ADB 模式等小帧队列，Wi-Fi 模式等图像队列，避免新小帧被阻塞轮询挡住
-                    frame = (mode == MODE_ADB)
-                            ? udpQueue.poll(200, TimeUnit.MILLISECONDS)
-                            : tcpImageQueue.poll(200, TimeUnit.MILLISECONDS);
-                    if (frame == null && mode == MODE_ADB) frame = tcpImageQueue.poll();
-                }
-                if (frame != null) {
-                    byte[] len = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-                            .putInt(frame.length).array();
-                    tcpOut.write(len);
-                    tcpOut.write(frame);
-                    tcpOut.flush();
-                    tcpSent.incrementAndGet();
+                byte[] frame = takeTcpFrame();
+                if (frame == null) break;
+                length.putInt(0, frame.length);
+                boolean trace = frame.length >= Protocol.HEADER_LEN && frame[3] == Protocol.T_IMAGE
+                        && Log.isLoggable("CameraTiming", Log.DEBUG);
+                long startNs = trace ? TimeSource.nowNs() : 0;
+                tcpOut.write(length.array());
+                tcpOut.write(frame);
+                tcpOut.flush();
+                tcpSent.incrementAndGet();
+                if (trace) {
+                    long endNs = TimeSource.nowNs();
+                    int seq = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getInt(4);
+                    Log.d("CameraTiming", "seq=" + seq + " tcp_start_ns=" + startNs + " tcp_end_ns=" + endNs);
                 }
             } catch (InterruptedException e) {
                 return;

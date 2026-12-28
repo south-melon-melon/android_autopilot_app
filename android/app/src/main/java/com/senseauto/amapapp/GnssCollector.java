@@ -27,6 +27,7 @@ public final class GnssCollector implements LocationListener {
     public volatile double lastLat, lastLon, lastSpeed, lastCourse, lastAlt, lastAcc;
     public volatile int lastSats;
     public volatile long lastUtcMs;
+    public volatile long lastSpeedFixNs;
 
     @SuppressLint("MissingPermission")
     public GnssCollector(Context ctx, NetTransport tx, HandlerThread thread) {
@@ -86,6 +87,7 @@ public final class GnssCollector implements LocationListener {
         lastLat = loc.getLatitude();
         lastLon = loc.getLongitude();
         lastSpeed = loc.hasSpeed() ? loc.getSpeed() : 0f;
+        lastSpeedFixNs = loc.hasSpeed() ? loc.getElapsedRealtimeNanos() : 0;
         lastCourse = loc.hasBearing() ? loc.getBearing() : 0f;
         lastAlt = loc.hasAltitude() ? loc.getAltitude() : 0;
         lastAcc = loc.getAccuracy();

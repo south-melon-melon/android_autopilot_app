@@ -98,7 +98,7 @@ class Recorder:
             self.bytes_in[ftype] = self.bytes_in.get(ftype, 0) + len(data)
             line = line[:-1] + ', "offset": %d}\n' % off
             self.index.write(line)
-            # 图像帧 5 Hz，逐条 flush 索引会拖慢落盘；其余帧立即可见
+            # 图像帧逐条 flush 索引会拖慢落盘；其余帧立即可见
             if ftype != T_IMAGE:
                 self.index.flush()
         self._side_effects(ftype, payload)
