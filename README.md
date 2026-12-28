@@ -195,7 +195,8 @@ Foxglove 操作：打开 Foxglove → Open connection → Foxglove WebSocket →
 
 - 2026-12-21 起话题由 `/app/*` 迁移为 `/phone/*` 与 `/phone_bridge/*`，消息包由 `app_msgs` 改为 `phone_msgs`。旧话题 `/app/route_info` 与 `/app/route_steps` 合并为 `/phone/navigation/route_meta`，其余为改名：`/app/image/compressed`→`/phone/camera/front/image/compressed`、`/app/imu`→`/phone/imu/data`、`/app/gnss`→`/phone/gnss/fix`、`/app/navi`→`/phone/navigation/info`、`/app/navi_state`→`/phone/navigation/state`、`/app/navi_aux`→`/phone/navigation/aux`、`/app/route`→`/phone/navigation/route`、`/app/status`→`/phone/diagnostics/status`、`/app/stats`→`/phone_bridge/stats`。
 - `ROUTE` 与 `ROUTE_STEPS` 仍按原协议分两帧到达，桥接节点缓存两者并在 path_id 与 revision 一致时合并发布 `RouteMeta`；新 revision 到达后自动重新配对，旧分段不会与新路径混发。
-- 消息时间戳为 PC 接收时刻；手机端 `t_mono_ns`、`t_exp_ns` 未换算为 ROS 时间。`last_ping_phone_uptime_s` 是手机开机后的单调时钟秒数，用于确认 PING/PONG 链路在计时。
+- `/phone/camera/front/image_capture` 只发布曝光时间可换算的 `bgr8` 图像。相机时钟来源未知时，手机发送 `t_exp_ns=0`，图像仍可通过 `image_raw` 预览。压缩图像与相机元数据保留接收时间。
+- IMU 和 INS 使用手机采样时刻换算后的 ROS 时间。桥从同一发送端近 30 秒的 PING 估算时钟偏移。最近 PING 超过 3 秒或样本换算后比接收时刻早超过 500 ms、晚超过 5 ms 时，该样本不发到感知或定位话题。估算精度受 PING 的单程传输时间影响。
 - `/phone/navigation/state`、`/phone/navigation/aux`、`/phone/navigation/route_meta` 由桥接节点缓存最后一条并每秒重发一次；手机端新版 APK 另外每 2 s 重发 NAVI_STATE/NAVI_AUX，避免中途接入时无数据。`/phone/navigation/info` 随高德回调约 1 Hz，`/phone/diagnostics/status` 与 `/phone_bridge/stats` 为 1 Hz。
 - `/phone/gnss/fix` 依赖手机定位更新，室内无 GPS 定位时手机不产生新 GNSS 帧，对应话题无新消息；室外装车后恢复约 1 Hz。
 - 同一进程发布的话题可用 `ros2 topic list`、`ros2 topic echo` 在已加载 `local_setup.ps1` 与 `ros2_ws/install/local_setup.ps1` 的 `ros2_lyrical` 终端中查看；Foxglove 频道名与 ROS 2 话题同名同类型（schema 编码 `ros2msg`、消息编码 `cdr`），自定义消息的 schema 由桥接节点内置定义生成。

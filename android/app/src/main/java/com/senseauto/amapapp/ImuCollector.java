@@ -10,7 +10,7 @@ import android.util.Log;
 
 import java.util.concurrent.atomic.AtomicLong;
 
-/** 采集加速度计、陀螺仪、磁力计原始量，在加速度计事件上组帧发送，固定约 100 Hz。 */
+/** 采集加速度计、陀螺仪和磁力计，以陀螺仪采样时间组帧，最高约 100 Hz。 */
 public final class ImuCollector implements SensorEventListener {
     private static final String TAG = "ImuCollector";
     /** 加速度计/陀螺仪请求周期 10 ms（100 Hz）。部分机型按 FASTEST 会输出 500 Hz，发送侧再按时间戳节流。 */
@@ -83,11 +83,11 @@ public final class ImuCollector implements SensorEventListener {
                 acc[0] = e.values[0]; acc[1] = e.values[1]; acc[2] = e.values[2];
                 hasAcc = true;
                 lastAx = acc[0]; lastAy = acc[1]; lastAz = acc[2];
-                break;
+                return;
             case Sensor.TYPE_GYROSCOPE:
                 gyr[0] = e.values[0]; gyr[1] = e.values[1]; gyr[2] = e.values[2];
                 lastGx = gyr[0]; lastGy = gyr[1]; lastGz = gyr[2];
-                return;
+                break;
             case Sensor.TYPE_MAGNETIC_FIELD:
                 mag[0] = e.values[0]; mag[1] = e.values[1]; mag[2] = e.values[2];
                 hasMag = true;
@@ -100,7 +100,9 @@ public final class ImuCollector implements SensorEventListener {
         }
         if (!hasAcc) return;
         // 部分机型即使请求 10 ms 周期仍按 500 Hz 回调，按事件时间戳节流到约 100 Hz 再发送
-        long t = TimeSource.sensorNs(e.timestamp);
+        long t = e.timestamp;
+        long now = TimeSource.nowNs();
+        if (t <= 0 || t > now || now - t > 500_000_000L) return;
         if (lastSendNs != 0 && t - lastSendNs < MIN_SEND_INTERVAL_NS) return;
         lastSendNs = t;
         if (!hasRotVec) updateAttitudeFromAccMag();

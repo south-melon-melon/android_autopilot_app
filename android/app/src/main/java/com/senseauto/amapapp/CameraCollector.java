@@ -8,7 +8,6 @@ import android.graphics.ImageFormat;
 import android.graphics.Rect;
 import android.graphics.YuvImage;
 import android.util.Base64;
-import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
@@ -29,36 +28,47 @@ import android.view.Surface;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
-import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
-/** 主摄 1280x720 彩色 JPEG（fmt=2），5 Hz 抽帧发送。 */
+/** 主摄 1280x720 彩色 JPEG（fmt=2），目标 10 Hz。 */
 @SuppressLint("MissingPermission")
 public final class CameraCollector {
     private static final String TAG = "CameraCollector";
-    public static final int SEND_HZ = 5;
+    public static final int SEND_HZ = 10;
     private static final long SEND_INTERVAL_NS = 1_000_000_000L / SEND_HZ;
+    private static final long PREVIEW_INTERVAL_NS = 200_000_000L;
+    private static final String TIMING_TAG = "CameraTiming";
     private static final long DEFAULT_EXPOSURE_NS = 5_000_000L;
     private static final int DEFAULT_ISO = 200;
     private static final int JPEG_QUALITY = 70;
 
     private final Context ctx;
     private final NetTransport tx;
-    private final HandlerThread thread;
     private final Handler handler;
+    private final HandlerThread previewThread = new HandlerThread("cam-preview",
+            android.os.Process.THREAD_PRIORITY_BACKGROUND);
+    private final Handler previewHandler;
+    private final AtomicBoolean previewBusy = new AtomicBoolean();
+    private final ByteArrayOutputStream jpegBuffer = new ByteArrayOutputStream(192 * 1024);
+    private byte[] nv21;
+    private byte[] uRowBuffer;
+    private byte[] vRowBuffer;
 
     private CameraDevice device;
     private CameraCaptureSession session;
     private ImageReader reader;
     private int width, height;
     private boolean manual = false;
+    private boolean exposureClockRealtime;
     private boolean awbAutoSupported = false;
     private volatile long exposureNs = DEFAULT_EXPOSURE_NS;
     private volatile int sensitivity = DEFAULT_ISO;
 
     private int seq = 0;
     private int frameId = 0;
-    private long lastSendNs = 0;
+    private long nextSendNs;
+    private long lastPreviewNs;
 
     public final AtomicLong framesIn = new AtomicLong();
     public final AtomicLong framesSent = new AtomicLong();
@@ -73,8 +83,9 @@ public final class CameraCollector {
     public CameraCollector(Context ctx, NetTransport tx, HandlerThread thread) {
         this.ctx = ctx;
         this.tx = tx;
-        this.thread = thread;
         this.handler = new Handler(thread.getLooper());
+        previewThread.start();
+        previewHandler = new Handler(previewThread.getLooper());
     }
 
     public void start() {
@@ -97,6 +108,9 @@ public final class CameraCollector {
                 return;
             }
             CameraCharacteristics ch = cm.getCameraCharacteristics(camId);
+            Integer clock = ch.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
+            exposureClockRealtime = clock != null
+                    && clock == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
             StreamConfigurationMap map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             Size pick = null;
             if (map != null) {
@@ -111,6 +125,9 @@ public final class CameraCollector {
             if (pick == null) { state = "无 YUV 输出尺寸"; return; }
             width = pick.getWidth();
             height = pick.getHeight();
+            nv21 = new byte[width * height * 3 / 2];
+            uRowBuffer = new byte[width];
+            vRowBuffer = new byte[width];
 
             int[] caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
             manual = false;
@@ -231,22 +248,44 @@ public final class CameraCollector {
         try {
             framesIn.incrementAndGet();
             long now = TimeSource.nowNs();
-            if (now - lastSendNs < SEND_INTERVAL_NS) {
+            long sensorNs = img.getTimestamp();
+            long tExposure = exposureClockRealtime && sensorNs > 0 && sensorNs <= now
+                    && now - sensorNs < 500_000_000L ? sensorNs : 0;
+            long cadenceNs = tExposure > 0 ? tExposure : now;
+            if (cadenceNs < nextSendNs) {
                 framesSkipped.incrementAndGet();
                 return;
             }
-            lastSendNs = now;
-            byte[] nv21 = toNv21(img);
-            long tExposure = TimeSource.sensorNs(img.getTimestamp());
+            // 按曝光时间推进固定节拍，允许 10 ms 抖动，避免 30 fps 的第三帧略早而被跳过。
+            nextSendNs = Math.max(nextSendNs + SEND_INTERVAL_NS, cadenceNs + SEND_INTERVAL_NS - 10_000_000L);
+            toNv21(img);
             YuvImage yuv = new YuvImage(nv21, ImageFormat.NV21, width, height, null);
-            ByteArrayOutputStream jos = new ByteArrayOutputStream();
-            yuv.compressToJpeg(new Rect(0, 0, width, height), JPEG_QUALITY, jos);
-            byte[] jpeg = jos.toByteArray();
-            byte[] f = Protocol.imageJpeg(seq++, now, frameId++, tExposure, exposureNs, sensitivity,
+            jpegBuffer.reset();
+            if (!yuv.compressToJpeg(new Rect(0, 0, width, height), JPEG_QUALITY, jpegBuffer)) {
+                framesSkipped.incrementAndGet();
+                return;
+            }
+            long encodedNs = TimeSource.nowNs();
+            byte[] jpeg = jpegBuffer.toByteArray();
+            int imageSeq = seq++;
+            byte[] f = Protocol.imageJpeg(imageSeq, encodedNs, frameId++, tExposure, exposureNs, sensitivity,
                     width, height, jpeg);
             tx.send(Protocol.T_IMAGE, f);
             framesSent.incrementAndGet();
-            updatePreview(jpeg);
+            if (Log.isLoggable(TIMING_TAG, Log.DEBUG)) {
+                Log.d(TIMING_TAG, "seq=" + imageSeq + " exposure_ns=" + tExposure
+                        + " acquired_ns=" + now + " encoded_ns=" + encodedNs + " bytes=" + jpeg.length);
+            }
+            if (now - lastPreviewNs >= PREVIEW_INTERVAL_NS && previewBusy.compareAndSet(false, true)) {
+                lastPreviewNs = now;
+                previewHandler.post(() -> {
+                    try {
+                        updatePreview(jpeg);
+                    } finally {
+                        previewBusy.set(false);
+                    }
+                });
+            }
         } catch (Exception e) {
             Log.w(TAG, "onImage: " + e);
         } finally {
@@ -255,43 +294,46 @@ public final class CameraCollector {
     }
 
     /** YUV_420_888 转 NV21（Y 平面 + VU 交错），兼容行/像素跨度填充。 */
-    private byte[] toNv21(Image img) {
+    private void toNv21(Image img) {
         Image.Plane[] planes = img.getPlanes();
         ByteBuffer y = planes[0].getBuffer();
         ByteBuffer u = planes[1].getBuffer();
         ByteBuffer v = planes[2].getBuffer();
         int yRow = planes[0].getRowStride();
         int yPix = planes[0].getPixelStride();
-        int uvRow = planes[1].getRowStride();
-        int uvPix = planes[1].getPixelStride();
+        int uRow = planes[1].getRowStride();
+        int vRow = planes[2].getRowStride();
+        int uPix = planes[1].getPixelStride();
+        int vPix = planes[2].getPixelStride();
         int yBase = y.position();
         int uBase = u.position();
         int vBase = v.position();
-        byte[] out = new byte[width * height * 3 / 2];
         int pos = 0;
         for (int row = 0; row < height; row++) {
             int off = yBase + row * yRow;
             if (yPix == 1) {
                 y.position(off);
-                y.get(out, pos, width);
+                y.get(nv21, pos, width);
                 pos += width;
             } else {
                 for (int col = 0; col < width; col++) {
-                    out[pos++] = y.get(off + col * yPix);
+                    nv21[pos++] = y.get(off + col * yPix);
                 }
             }
         }
         int cw = width / 2;
         int ch = height / 2;
         for (int row = 0; row < ch; row++) {
-            int off = row * uvRow;
+            // 最后一行可能没有尾部填充，只读到最后一个有效像素。
+            u.position(uBase + row * uRow);
+            v.position(vBase + row * vRow);
+            u.get(uRowBuffer, 0, (cw - 1) * uPix + 1);
+            v.get(vRowBuffer, 0, (cw - 1) * vPix + 1);
             for (int col = 0; col < cw; col++) {
-                int idx = off + col * uvPix;
-                out[pos++] = v.get(vBase + idx);
-                out[pos++] = u.get(uBase + idx);
+                nv21[pos++] = vRowBuffer[col * vPix];
+                nv21[pos++] = uRowBuffer[col * uPix];
             }
         }
-        return out;
     }
 
     /** 2x 下采样为 640x360 彩色 JPEG，供面板显示。 */
@@ -315,6 +357,7 @@ public final class CameraCollector {
 
     public void stop() {
         running = false;
+        previewThread.quitSafely();
         try { if (session != null) session.close(); } catch (Exception ignore) {}
         try { if (device != null) device.close(); } catch (Exception ignore) {}
         try { if (reader != null) reader.close(); } catch (Exception ignore) {}

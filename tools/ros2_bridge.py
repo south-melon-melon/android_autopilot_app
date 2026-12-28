@@ -21,7 +21,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from rclpy.serialization import serialize_message
-from sensor_msgs.msg import CompressedImage, Imu, NavSatFix
+from sensor_msgs.msg import CompressedImage, Image, Imu, NavSatFix
 from nav_msgs.msg import Path
 from geometry_msgs.msg import PoseStamped
 from phone_msgs.msg import (
@@ -40,10 +40,15 @@ from receiver import (  # noqa: E402
 
 EARTH_R = 6378137.0
 D2R = math.pi / 180.0
-# 时钟偏移估计窗口：取窗口内 (电脑接收时刻 - 手机单调时钟) 的最小值，对应传输延迟最小的一帧
+# 取窗口内 PING 接收时间与手机发送时间之差的最小值。
 CLOCK_OFFSET_WINDOW_NS = 30 * 1_000_000_000
+CLOCK_PING_MAX_AGE_NS = 3 * 1_000_000_000
+SAMPLE_MAX_AGE_NS = 500_000_000
+CLOCK_LEAD_TOLERANCE_NS = 5_000_000
 
 TOPIC_IMAGE = '/phone/camera/front/image/compressed'
+TOPIC_IMAGE_RAW = '/phone/camera/front/image_raw'
+TOPIC_IMAGE_CAPTURE = '/phone/camera/front/image_capture'
 TOPIC_CAMERA_META = '/phone/camera/front/meta'
 TOPIC_IMU = '/phone/imu/data'
 TOPIC_GNSS = '/phone/gnss/fix'
@@ -288,9 +293,17 @@ def gray_to_png(w, h, gray):
 # ---------------------------------------------------------------- ROS 2 节点
 
 class BridgeNode(Node):
-    def __init__(self, foxglove_server=None):
+    def __init__(self, foxglove_server=None, raw_images=False):
         super().__init__('app_rx_bridge')
         self.fox = foxglove_server
+        self.raw_image = None
+        self.capture_image = None
+        if raw_images:
+            import cv2
+            import numpy as np
+
+            self._cv2 = cv2
+            self._np = np
         self.lock = threading.Lock()
         self.counts = {t: 0 for t in NAMES}
         self.bad = 0
@@ -308,6 +321,9 @@ class BridgeNode(Node):
         # 电脑时钟相对手机单调时钟的偏移估计，元素为 (电脑接收时刻, 偏移)
         self.clock_offset_samples = collections.deque()
         self.clock_offset_ns = 0
+        self.clock_peer = None
+        self.last_clock_sample_ns = None
+        self.last_ping_received_ns = None
 
         # 统一用 Reliable：可同时兼容 Reliable 与 Best Effort 订阅端（含 Foxglove Bridge）
         sensor_qos = QoSProfile(
@@ -332,10 +348,14 @@ class BridgeNode(Node):
             TOPIC_STATUS: self.create_publisher(PhoneStatus, TOPIC_STATUS, state_qos),
             TOPIC_STATS: self.create_publisher(BridgeStats, TOPIC_STATS, state_qos),
         }
+        if raw_images:
+            self.raw_image = self.create_publisher(Image, TOPIC_IMAGE_RAW, sensor_qos)
+            self.capture_image = self.create_publisher(Image, TOPIC_IMAGE_CAPTURE, sensor_qos)
         self.timer = self.create_timer(1.0, self._on_timer)
 
-    def _stamp(self, msg):
-        now_ns = self.get_clock().now().nanoseconds
+    def _stamp(self, msg, now_ns=None):
+        if now_ns is None:
+            now_ns = self.get_clock().now().nanoseconds
         msg.header.stamp.sec = now_ns // 1_000_000_000
         msg.header.stamp.nanosec = now_ns % 1_000_000_000
         return now_ns
@@ -349,34 +369,55 @@ class BridgeNode(Node):
         self.republish[topic] = msg
         self._emit(topic, msg, stamp_ns)
 
-    def _update_clock_offset(self, t_mono_ns, recv_ns):
-        """用帧头的手机单调时钟与电脑接收时刻更新时钟偏移估计。
+    def _update_clock_offset(self, t_mono_ns, recv_ns, peer):
+        """用 PING 的手机单调时钟与电脑接收时刻更新时钟偏移估计。
 
         偏移取窗口内 (recv_ns - t_mono_ns) 的最小值：接收延迟只会让差值变大，
         最小值对应延迟最小的一帧，误差即该帧的传输延迟。
         """
         if t_mono_ns <= 0 or recv_ns <= t_mono_ns:
             return
-        samples = self.clock_offset_samples
-        samples.append((recv_ns, recv_ns - t_mono_ns))
-        while samples and recv_ns - samples[0][0] > CLOCK_OFFSET_WINDOW_NS:
-            samples.popleft()
-        best = min(off for _, off in samples)
         with self.lock:
-            self.clock_offset_ns = best
+            samples = self.clock_offset_samples
+            if (self.clock_peer != peer or self.last_clock_sample_ns is None
+                    or t_mono_ns <= self.last_clock_sample_ns
+                    or not 0 <= recv_ns - self.last_ping_received_ns <= CLOCK_PING_MAX_AGE_NS):
+                samples.clear()
+            self.clock_peer = peer
+            self.last_clock_sample_ns = t_mono_ns
+            self.last_ping_received_ns = recv_ns
+            samples.append((recv_ns, recv_ns - t_mono_ns))
+            while recv_ns - samples[0][0] > CLOCK_OFFSET_WINDOW_NS:
+                samples.popleft()
+            self.clock_offset_ns = min(off for _, off in samples)
 
-    def handle_frame(self, ftype, seq, t_ns, payload, source, recv_ns=None):
+    def _clock_offset_at(self, recv_ns, peer):
+        with self.lock:
+            if (self.clock_peer == peer and self.last_ping_received_ns is not None
+                    and 0 <= recv_ns - self.last_ping_received_ns <= CLOCK_PING_MAX_AGE_NS):
+                return self.clock_offset_ns
+        return 0
+
+    @staticmethod
+    def _sample_stamp(t_mono_ns, offset_ns, recv_ns):
+        stamp_ns = t_mono_ns + offset_ns
+        if (t_mono_ns > 0 and offset_ns > 0
+                and -CLOCK_LEAD_TOLERANCE_NS <= recv_ns - stamp_ns <= SAMPLE_MAX_AGE_NS):
+            return stamp_ns
+        return None
+
+    def handle_frame(self, ftype, seq, t_ns, payload, source, recv_ns=None, peer=None):
         if recv_ns is None:
             recv_ns = time.time_ns()
-        self._update_clock_offset(t_ns, recv_ns)
+        offset_ns = self._clock_offset_at(recv_ns, peer)
         name = NAMES.get(ftype, 'unknown_%d' % ftype)
         with self.lock:
             self.counts[ftype] = self.counts.get(ftype, 0) + 1
         try:
             if ftype == T_IMAGE:
-                self._on_image(payload)
+                self._on_image(payload, recv_ns, offset_ns)
             elif ftype == T_IMU:
-                self._on_imu(payload)
+                self._on_imu(payload, self._sample_stamp(t_ns, offset_ns, recv_ns))
             elif ftype == T_GNSS:
                 self._on_gnss(payload)
             elif ftype == T_ROUTE:
@@ -428,7 +469,7 @@ class BridgeNode(Node):
             elif ftype == T_GCJ_LOC:
                 self._on_gcj_loc(payload)
             elif ftype == T_INS:
-                self._on_ins(payload)
+                self._on_ins(payload, self._sample_stamp(t_ns, offset_ns, recv_ns))
             elif ftype == T_STATUS:
                 msg = PhoneStatus()
                 stamp_ns = self._stamp(msg)
@@ -456,13 +497,13 @@ class BridgeNode(Node):
         msg.source = int(source)
         self._emit(TOPIC_GCJ_LOC, msg, stamp_ns)
 
-    def _on_ins(self, payload):
-        if len(payload) < 45:
+    def _on_ins(self, payload, stamp_ns):
+        if stamp_ns is None or len(payload) < 45:
             return
         (utc_ms, lat, lon, vn, ve, heading, acc_est, age_s, status) = \
             struct.unpack_from('<qddfffffB', payload, 0)
         msg = InsState()
-        stamp_ns = self._stamp(msg)
+        self._stamp(msg, stamp_ns)
         msg.header.frame_id = 'gcj02'
         msg.coord_sys = 'GCJ-02'
         msg.utc_ms = int(utc_ms)
@@ -476,10 +517,10 @@ class BridgeNode(Node):
         msg.status = int(status)
         self._emit(TOPIC_INS, msg, stamp_ns)
 
-    def _on_image(self, payload):
+    def _on_image(self, payload, received_ns, offset_ns):
         d = decode_image(payload)
         msg = CompressedImage()
-        stamp_ns = self._stamp(msg)
+        stamp_ns = self._stamp(msg, received_ns)
         msg.header.frame_id = 'phone_camera'
         body = d['body']
         if d['fmt'] == 2:
@@ -490,7 +531,7 @@ class BridgeNode(Node):
         else:
             return
         msg.data = body
-        # 元数据先于图像发布，订阅端收到图像时即可按 frame_id 或 header.stamp 取到对应元数据
+        # 压缩图像和元数据保留同一接收时间。感知直接订阅带曝光时间的解码图像。
         meta = CameraMeta()
         meta.header.stamp.sec = stamp_ns // 1_000_000_000
         meta.header.stamp.nanosec = stamp_ns % 1_000_000_000
@@ -502,17 +543,39 @@ class BridgeNode(Node):
         meta.width = int(d['w'])
         meta.height = int(d['h'])
         meta.format = int(d['fmt'])
-        with self.lock:
-            meta.clock_offset_ns = int(self.clock_offset_ns)
+        meta.clock_offset_ns = offset_ns
         self._emit(TOPIC_CAMERA_META, meta, stamp_ns)
         self._emit(TOPIC_IMAGE, msg, stamp_ns)
+        if self.raw_image is not None:
+            self._publish_raw_image(body, meta, stamp_ns)
 
-    def _on_imu(self, payload):
-        if len(payload) < 37:
+    def _publish_raw_image(self, body, meta, received_ns):
+        if not body:
+            return
+        try:
+            pixels = self._cv2.imdecode(self._np.frombuffer(body, self._np.uint8), self._cv2.IMREAD_COLOR)
+        except self._cv2.error:
+            return
+        if pixels is None or pixels.shape[:2] != (meta.height, meta.width):
+            return
+        exposure_ns = self._sample_stamp(meta.t_exp_ns, meta.clock_offset_ns, received_ns)
+        msg = Image()
+        msg.header.frame_id = meta.header.frame_id
+        self._stamp(msg, exposure_ns or received_ns)
+        msg.height, msg.width = pixels.shape[:2]
+        msg.encoding = 'bgr8'
+        msg.step = msg.width * 3
+        msg.data = pixels.tobytes()
+        self.raw_image.publish(msg)
+        if exposure_ns is not None:
+            self.capture_image.publish(msg)
+
+    def _on_imu(self, payload, stamp_ns):
+        if stamp_ns is None or len(payload) < 37:
             return
         d = decode_imu(payload)
         msg = Imu()
-        stamp_ns = self._stamp(msg)
+        self._stamp(msg, stamp_ns)
         msg.header.frame_id = 'phone_imu'
         ox, oy, oz, ow = euler_to_quaternion(d['heading'], d['roll'], d['pitch'])
         msg.orientation.x = ox
@@ -682,7 +745,7 @@ class BridgeNode(Node):
                     s.sendto(pong, addr)
                 except OSError:
                     pass
-                self._update_clock_offset(t1, recv_ns)
+                self._update_clock_offset(t1, recv_ns, addr[0])
                 with self.lock:
                     self.pings += 1
                     self.last_ping_phone_ns = t1
@@ -690,7 +753,7 @@ class BridgeNode(Node):
                 continue
             with self.lock:
                 self.udp_src = '%s:%d' % (addr[0], addr[1])
-            self.handle_frame(ftype, seq, t_ns, payload, 'udp', recv_ns)
+            self.handle_frame(ftype, seq, t_ns, payload, 'udp', recv_ns, peer=addr[0])
         s.close()
 
     def serve_tcp(self, port, stop):
@@ -712,10 +775,10 @@ class BridgeNode(Node):
             key = '%s:%d' % (addr[0], addr[1])
             with self.lock:
                 self.tcp_clients.add(key)
-            threading.Thread(target=self._tcp_conn, args=(conn, key), daemon=True).start()
+            threading.Thread(target=self._tcp_conn, args=(conn, key, addr[0]), daemon=True).start()
         srv.close()
 
-    def _tcp_conn(self, conn, key):
+    def _tcp_conn(self, conn, key, peer):
         try:
             while True:
                 head = self._recv_exact(conn, 4)
@@ -741,13 +804,13 @@ class BridgeNode(Node):
                     t3 = time.time_ns()
                     pong = make_frame(T_PONG, seq, t3, struct.pack('<qqq', t1, t2, t3))
                     conn.sendall(struct.pack('<I', len(pong)) + pong)
-                    self._update_clock_offset(t1, recv_ns)
+                    self._update_clock_offset(t1, recv_ns, peer)
                     with self.lock:
                         self.pings += 1
                         self.last_ping_phone_ns = t1
                         self.tcp_pings += 1
                     continue
-                self.handle_frame(ftype, seq, t_ns, payload, 'tcp', recv_ns)
+                self.handle_frame(ftype, seq, t_ns, payload, 'tcp', recv_ns, peer=peer)
         except (OSError, ValueError, struct.error):
             pass
         finally:
@@ -775,6 +838,9 @@ def main():
     ap.add_argument('--tcp-port', type=int, default=9101)
     ap.add_argument('--domain-id', type=int, default=None)
     ap.add_argument('--foxglove-host', default='127.0.0.1')
+    ap.add_argument('--raw-images', action=argparse.BooleanOptionalAction,
+                    default=os.environ.get('AP_CAMERA_SOURCE', 'legacy') in ('legacy', 'phone'),
+                    help='Publish decoded bgr8 ROS images for direct camera subscribers')
     ap.add_argument('--foxglove-port', type=int, default=8765, help='Foxglove WebSocket 端口，0 表示关闭')
     args, ros_args = ap.parse_known_args()
     if args.domain_id is not None:
@@ -782,7 +848,7 @@ def main():
 
     rclpy.init(args=ros_args or None)
     fox = FoxgloveServer(args.foxglove_host, args.foxglove_port) if args.foxglove_port else None
-    node = BridgeNode(fox)
+    node = BridgeNode(fox, raw_images=args.raw_images)
     if fox is not None:
         node.get_logger().info('[foxglove] ws://%s:%d' % (args.foxglove_host, args.foxglove_port))
     stop = threading.Event()
